@@ -11,6 +11,8 @@ import json
 import signal
 import sys
 import time
+import os
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -299,23 +301,31 @@ async def download_camera(
             )
 
             try:
+                temp_path = None
+                vod_download = None
                 vod_download = await host.download_vod(filename=vod_file.file_name)
 
-                with open(filepath, "wb") as f:
+                with tempfile.NamedTemporaryFile(mode="wb", dir=cam_dir, prefix=filename + ".", suffix=".part", delete=False) as f:
+                    temp_path = Path(f.name)
                     while True:
                         chunk = await vod_download.stream.read(1024 * 1024)
                         if not chunk:
                             break
                         f.write(chunk)
 
-                vod_download.close()
+                os.replace(temp_path, filepath)
                 downloaded += 1
                 actual_dl_bytes += vod_file.size if vod_file.size else 0
                 print(" OK")
             except ReolinkError as e:
                 print(f" FEHLER: {e}")
-                if filepath.exists():
-                    filepath.unlink()
+            finally:
+                try:
+                    if vod_download is not None:
+                        vod_download.close()
+                finally:
+                    if temp_path is not None:
+                        temp_path.unlink(missing_ok=True)
 
         if skipped > 0:
             print(f"  {skipped} Datei(en) übersprungen (existieren bereits).")

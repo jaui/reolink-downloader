@@ -194,13 +194,15 @@ def build_output(selected: list[tuple[datetime, Path, int]], output_path: Path) 
         tmp_path = Path(tmp)
         print(f"  Extracting {len(selected)} frames...")
         ok = 0
-        for i, (ts, video, frame_idx) in enumerate(selected):
-            out = tmp_path / f"frame_{i:06d}.jpg"
+        for ts, video, frame_idx in selected:
+            out = tmp_path / f"frame_{ok:06d}.jpg"
             if extract_frame(video, frame_idx, out):
                 ok += 1
             else:
                 print(f"    Warning: failed to extract frame {frame_idx} from {video.name}")
         print(f"  Extracted {ok}/{len(selected)} frames")
+        if not ok:
+            raise RuntimeError("No frames could be extracted")
         print(f"  Building timelapse -> {output_path}")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         build_timelapse(tmp_path, output_path, OUTPUT_FPS, OUTPUT_WIDTH, OUTPUT_HEIGHT)
