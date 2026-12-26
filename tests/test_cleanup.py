@@ -328,10 +328,63 @@ def test_dry_run_notices_a_running_detection(cleanup, data, capsys):
     assert rc == 1 and "läuft gerade eine Auswertung" in out and OLD in text(data, "garage2/events.jsonl")
 
 
-def test_labeled_clips_are_counted(cleanup, data, capsys):
-    """Befund 22: am Löschen ändert sich nichts, aber die Zahl steht dabei."""
+def shift_sub(data, seconds=2):
+    """Der Main-Clip beginnt etwas später als der Sub-Clip."""
+    f = data / f"garage2_192.0.2.1/{OLD}/{OLD}_10-00-00.mp4"
+    f.rename(f.with_name(f"{OLD}_10-00-{seconds:02}.mp4"))
+
+
+@pytest.mark.parametrize("change", [{"cls": ""}, {"cls": "car"}, {"cls": "", "plate": "AAA111"}])
+def test_confirmed_clips_stay_with_their_data(cleanup, data, viewer, capsys, change):
+    """Befund 22, vom Nutzer entschieden"""
+    assert viewer.label(f"garage2/{OLD}_10-00-00/person/1", **change).status_code == 200
+    shift_sub(data)
+    other = data / f"garage2_sub_192.0.2.1/{OLD}/{OLD}_10-00-30.mp4"
+    other.write_bytes(b"x")
+    before = snapshot(data)
+    rc, out = both(cleanup, capsys, "--what", "videos,events,plates")
+    assert rc == 0 and "deshalb behalten: 1 Clip(s), der älteste vom " + OLD in out
+    after = {k: v for k, v in snapshot(data).items() if not k.endswith(".lock")}
+    assert after == {k: v for k, v in before.items() if other.name not in k}
+
+
+def test_false_alarms_are_not_kept(cleanup, data, capsys):
     rc, out = both(cleanup, capsys, "--what", "videos")
-    assert rc == 0 and "Betroffen waren 1 Clip(s) mit Korrekturen von Hand (die Korrekturen selbst bleiben)" in out
+    assert rc == 0 and "behalten" not in out and not list(data.glob(f"garage2_*/{OLD}/2*.mp4"))
+
+
+def test_confirmed_clips_go_together_with_labels(cleanup, data, viewer):
+    viewer.label(f"garage2/{OLD}_10-00-00/person/1", cls="")
+    assert cleanup("--older-than", "30", "--what", ALL, "--delete") == 0
+    assert not list(data.glob(f"garage2_*/{OLD}/2*.mp4")) and list(viewer.db()) == [f"garage2/{NEW}_10-00-00/person/1"]
+
+
+@pytest.mark.parametrize("what", ["videos,events,plates", ALL])
+def test_nothing_is_deleted_without_the_labels(cleanup, data, viewer, capsys, what):
+    viewer.db()
+    gc.collect()
+    (data / "detections/labels.db").write_bytes(b"kaputt" * 500)
+    before = snapshot(data)
+    rc, out = both(cleanup, capsys, "--what", what)
+    assert rc == 1 and "alles: detections/labels.db nicht lesbar" in out and snapshot(data) == before
+
+
+def test_labels_are_read_through_a_link(cleanup, data, viewer, tmp_path_factory, capsys):
+    """detections auf einer anderen Platte: bestätigte Clips bleiben, ohne die Platte wird nichts gelöscht."""
+    viewer.label(f"garage2/{OLD}_10-00-00/person/1", cls="")
+    other = tmp_path_factory.mktemp("platte5") / "d"
+    gc.collect()
+    shutil.move(str(data / "detections"), str(other))
+    link(data / "detections", other)
+    clips = sorted(data.glob("garage2_*/*/2*.mp4"))
+    try:
+        rc, out = both(cleanup, capsys, "--what", "videos")
+        assert rc == 0 and "behalten: 1 Clip(s)" in out and sorted(data.glob("garage2_*/*/2*.mp4")) == clips
+        other.rename(other.with_name("weg"))
+        rc, out = both(cleanup, capsys, "--what", "videos")
+        assert rc == 1 and "labels.db nicht lesbar" in out and sorted(data.glob("garage2_*/*/2*.mp4")) == clips
+    finally:
+        unlink(data / "detections")
 
 
 def test_label_database_on_a_network_share(cleanup, monkeypatch):

@@ -14,6 +14,9 @@ aus config.json. Verknüpfungen (Links, Junctions) unterhalb davon werden nicht 
 bleiben, solange der Clip noch da ist oder sein Ordner nicht durchsucht werden konnte, sonst würde er neu
 ausgewertet. Im Zweifel bleibt etwas liegen; das steht am Ende der Ausgabe, der Rückgabecode ist dann 1.
 
+Von Hand bestätigte oder korrigierte Clips bleiben samt ihren Erkennungsdaten, außer wenn alles davon als
+Fehlalarm markiert ist oder --what auch labels nennt.
+
     python cleanup.py --older-than 30 --what plates             # Probelauf
     python cleanup.py --older-than 90 --what videos,events --delete
 """
@@ -27,12 +30,12 @@ import stat
 import sys
 import time
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
 from clip_common import jsonl_rows, lock_folder, read_config, read_done
-from timelapse import FILENAME_RE, parse_video_start
+from timelapse import FILENAME_RE
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
@@ -91,6 +94,15 @@ def row_clip(row: dict | None) -> Path | None:
     return clip if clip and FILENAME_RE.fullmatch(clip.name) else None
 
 
+def start_of(name: str) -> datetime | None:
+    """Beginn des Clips, zu dem ein Datei- oder Bildname gehört."""
+    m = re.search(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", name)
+    try:
+        return datetime.strptime(m[0], "%Y-%m-%d_%H-%M-%S") if m else None
+    except ValueError:
+        return None
+
+
 class Cleanup:
     def __init__(self, root: Path, cameras: list[dict], cutoff: str, delete: bool, allow_empty: bool = False):
         self.root, self.det, self.cutoff = root, root / "detections", cutoff
@@ -100,7 +112,8 @@ class Cleanup:
         self.unsure: dict[tuple[str, str], str] = {}        # (Kamera, "" oder "_sub") -> warum nicht durchsucht
         self.absent: dict[tuple[str, str], str] = {}        # dasselbe für Ordner, die fehlen oder leer sind
         self.gone: set[Path] = set()
-        self.touched: set[tuple] = set()                    # (Kamera, Clip-Beginn), von denen etwas gelöscht wird
+        self.confirmed: dict[tuple, tuple[str, str]] = {}   # (Kamera oder None, Beginn) -> von Hand bestätigter Clip
+        self.spared: set[tuple[str, str]] = set()           # davon die, von denen sonst etwas gelöscht würde
         self.unknown: Counter = Counter()                   # alte Daten je Kamera, die nicht in config.json steht
         self.kept: list[str] = []
         self.errors = 0
@@ -112,6 +125,7 @@ class Cleanup:
         # Unter einer zweiten Adresse derselben Kamera gefunden: dann gab es unter der ersten nur noch nichts
         for name, sub, _d in self.dirs:
             self.absent.pop((name, sub), None)
+        self.labels_known = True
         self.label_rows = self.read_label_rows()
         # Vor dem ersten Löschen bestimmen: neuester Tag je Kamera, bei Clips und insgesamt
         self.newest_clip: dict[str | None, str] = {}
@@ -159,7 +173,7 @@ class Cleanup:
             for p in real_files(self.det / "plates" / sub):
                 if m := pattern.fullmatch(p.name):
                     yield m.group(1), m.group(2)
-        for _key, camera, video in self.label_rows:
+        for _key, camera, video, _cls in self.label_rows:
             yield camera, video[:10]
 
     def rows(self, path: Path) -> list[dict]:
@@ -197,6 +211,21 @@ class Cleanup:
                   "Entweder geht die Uhr dieses PCs vor, oder die Kamera hat lange nichts aufgenommen bzw. es wurde "
                   "lange nichts geladen. Stimmt die Uhr, mit --allow-empty wiederholen.")
         return True
+
+    def confirm(self) -> None:
+        """Die bestätigten Clips merken. Main- und Sub-Dateinamen eines Ereignisses weichen etwas voneinander ab."""
+        for _key, camera, video, cls in self.label_rows:
+            if cls != "fp" and (start := start_of(video)):
+                for s in range(-MATCH_TOLERANCE_S, MATCH_TOLERANCE_S + 1):
+                    for c in (camera, None):
+                        self.confirmed[c, start + timedelta(seconds=s)] = (video, camera)
+
+    def spare(self, camera: str | None, name: str) -> bool:
+        """Gehört die alte Datei oder Zeile zu einem von Hand bestätigten Clip? camera=None: Kamera unbekannt."""
+        clip = self.confirmed.get((camera, start_of(name)))
+        if clip:
+            self.spared.add(clip)
+        return bool(clip)
 
     def may_go(self, camera: str | None, day: str, what: str) -> bool:
         if not self.old(day):
@@ -307,10 +336,7 @@ class Cleanup:
             if clip is None:
                 return False
             cam = camera or row.get("camera") or None
-            if not self.may_go(cam, clip.name[:10], what):
-                return False
-            self.touched.add((cam, parse_video_start(clip)))
-            return True
+            return self.may_go(cam, clip.name[:10], what) and not self.spare(cam, clip.name)
         self.rewrite(path, drop)
 
     def rewrite_done(self, path: Path, sub: str, camera: str | None) -> None:
@@ -354,9 +380,8 @@ class Cleanup:
                 for day in date_dirs(d):
                     if self.old(day.name) and self.usable(day):
                         clips = clips_of(day)
-                        files += clips
+                        files += [p for p in clips if not self.spare(name, p.name)]
                         other += [p.name for p in day.iterdir() if p not in clips]
-                self.touched |= {(name, parse_video_start(p)) for p in files}
                 self.remove(f"Clips {d.name}", files)
                 if other:
                     print(f"    dort bleiben {len(other)} andere Datei(en) in alten Datumsordnern liegen, z. B. {other[0]}")
@@ -387,8 +412,9 @@ class Cleanup:
                 continue
             self.rewrite_rows(d / "events.jsonl", name, "Erkennungsdaten")
             if self.usable(d / "crops"):
-                self.remove(f"Bildausschnitte {name}", [p for p in real_files(d / "crops")
-                                                        if (m := CROP_RE.fullmatch(p.name)) and self.old(m.group(1))])
+                self.remove(f"Bildausschnitte {name}", [
+                    p for p in real_files(d / "crops") if (m := CROP_RE.fullmatch(p.name))
+                    and self.old(m.group(1)) and not self.spare(name, p.name)])
             for f in ("done_v2.txt", "done.txt"):
                 self.rewrite_done(d / f, "_sub", name)
             for fh in locks:
@@ -410,7 +436,7 @@ class Cleanup:
             if self.usable(d / sub):
                 self.remove(f"Bilder plates/{sub}", [
                     p for p in real_files(d / sub) if (m := pattern.fullmatch(p.name))
-                    and self.may_go(m.group(1), m.group(2), "Kennzeichendaten")])
+                    and self.may_go(m.group(1), m.group(2), "Kennzeichendaten") and not self.spare(m.group(1), p.name)])
         self.rewrite_done(d / "done.txt", "", None)
         for fh in locks:
             fh.close()
@@ -421,16 +447,18 @@ class Cleanup:
         return sqlite3.connect(f"file://{'' if path.startswith('/') else '/'}{quote(path, safe='/:')}?mode={mode}",
                                uri=True, timeout=10)
 
-    def read_label_rows(self) -> list[tuple[str, str, str]]:
-        """(Schlüssel, Kamera, Clip) der Korrekturen von Hand."""
-        if path_kind(self.det) != "dir" or path_kind(self.det / "labels.db") != "file":
+    def read_label_rows(self) -> list[tuple[str, str, str, str | None]]:
+        """(Schlüssel, Kamera, Clip, Klasse) der Korrekturen von Hand; gelesen wird auch über Verknüpfungen."""
+        db = self.det / "labels.db"
+        if not path_kind(db) and path_kind(self.det) != "link":
             return []
         con = None
         try:
             con = self.open_labels("ro")
-            return [r for r in con.execute("SELECT key, camera, video FROM labels") if re.fullmatch(CLIP, r[2] or "")]
+            return [r for r in con.execute("SELECT key, camera, video, cls FROM labels") if re.fullmatch(CLIP, r[2] or "")]
         except sqlite3.Error as e:
-            self.keep(f"detections/labels.db nicht lesbar ({e}); Korrekturen von Hand sind daher nicht berücksichtigt")
+            self.labels_known = False
+            self.keep(f"alles: detections/labels.db nicht lesbar ({e}), die von Hand bestätigten Clips sind unbekannt")
             return []
         finally:
             if con:
@@ -439,7 +467,7 @@ class Cleanup:
     def labels(self) -> None:
         if not self.usable(self.det) or not self.usable(self.det / "labels.db", "file"):
             return
-        keys = [(key,) for key, camera, video in self.label_rows if self.may_go(camera, video[:10], "Korrekturen")]
+        keys = [(key,) for key, camera, video, _cls in self.label_rows if self.may_go(camera, video[:10], "Korrekturen")]
         con = None
         try:
             if self.delete and keys:
@@ -456,20 +484,15 @@ class Cleanup:
             if con:
                 con.close()
 
-    def labeled_clips(self) -> int:
-        """Wie viele der betroffenen Clips von Hand bestätigt oder korrigiert sind."""
-        shifts = [timedelta(seconds=s) for s in range(-MATCH_TOLERANCE_S, MATCH_TOLERANCE_S + 1)]
-        clips = {(camera, video) for _key, camera, video in self.label_rows}
-        return sum(any((c, parse_video_start(Path(video + ".mp4")) + s) in self.touched
-                       for c in (camera, None) for s in shifts) for camera, video in clips)
-
     def run(self, parts: list[str]) -> int:
+        if "labels" not in parts:
+            self.confirm()
         for part in PARTS:          # feste Reihenfolge: done-Einträge hängen davon ab, welche Clips noch da sind
-            if part in parts:
+            if part in parts and self.labels_known:
                 getattr(self, part)()
-        if n := self.labeled_clips():
-            print(f"  Betroffen {'waren' if self.delete else 'sind'} {n} Clip(s) mit Korrekturen von Hand"
-                  + ("" if "labels" in parts else " (die Korrekturen selbst bleiben)"))
+        if self.spared:
+            print(f"  Von Hand bestätigt und deshalb behalten: {len(self.spared)} Clip(s), der älteste vom "
+                  f"{min(self.spared)[0][:10]}")
         for (what, camera), n in self.unknown.items():
             if n:
                 self.keep(f"{what} der Kamera {camera}: {n} alte Einträge/Bilder, Kamera steht nicht in config.json")

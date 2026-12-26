@@ -180,7 +180,9 @@ Gelöscht werden nur Dateien nach dem eigenen Namensschema im `output_dir` und n
 - **Ordner fehlt, ist leer oder eine Verknüpfung:** Die Clips gelten weiter als bearbeitet, sonst würden sie nach dem Wiederverbinden der Platte neu ausgewertet.
 - **Frühere Kameras oder Adressen:** Die Kamera mit altem Namen und alter Adresse zusätzlich in `config.json` eintragen und den Aufruf wiederholen, oder die Dateien von Hand löschen.
 
-**Von Hand bestätigte oder korrigierte Clips werden mitgelöscht.** Probelauf und Löschen nennen ihre Zahl; die Korrekturen selbst verschwinden nur mit `labels`. `detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
+**Von Hand bestätigte oder korrigierte Clips bleiben**, auch wenn sie älter als die Frist sind, samt Bildausschnitten, Erkennungen und Kennzeichendaten dieses Clips (Main- und Sub-Stream). Probelauf und Löschen nennen ihre Zahl. Ausgenommen sind Clips, in denen nur Fehlalarme markiert wurden. Wer auch bestätigte Clips löschen will, nennt zusätzlich `labels`; dann verschwinden die alten Korrekturen ebenfalls. Ist `labels.db` nicht lesbar, wird nichts gelöscht.
+
+`detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
 
 ## Tests
 
