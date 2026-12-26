@@ -98,6 +98,7 @@ img { display: block; max-width: 100%; }
 /* ---------- Inhalt ---------- */
 main { padding: 16px; max-width: 1400px; margin: 0 auto; }
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+.warnings { margin: 12px 16px 0; padding: 8px 12px; border: 1px solid var(--warn); border-radius: var(--radius); color: var(--warn); font-size: 13px; overflow-wrap: anywhere; }
 .summary { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
 
 /* Tagesliste */
@@ -224,6 +225,7 @@ main { padding: 16px; max-width: 1400px; margin: 0 auto; }
 .day-prog { grid-column: 1 / -1; display: grid; grid-template-columns: auto 1fr auto 1fr; gap: 4px 8px; align-items: center; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .day-prog .pbar { height: 4px; }
 .day-prog.complete { display: flex; gap: 6px; }
+.day-prog.warn { color: var(--warn); }
 .day.empty-day .day-counts, .day.empty-day .strip-rows { opacity: .45; }
 
 /* ---------- Nachklassifikation ---------- */

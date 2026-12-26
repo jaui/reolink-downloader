@@ -20,11 +20,11 @@ KEYRING_SERVICE = "reolink-downloader"
 COMMANDS = ["GetIsp", "GetIrLights", "GetImage", "GetWhiteLed", "GetEnc", "GetDevInfo"]
 
 
-async def dump(cam: dict, username: str) -> None:
+async def dump(cam: dict, username: str, config_https: bool | None = None) -> None:
     password = keyring.get_password(KEYRING_SERVICE, username)
     if not password:
         sys.exit("Fehler: Kein Passwort gespeichert. Zuerst: python reolink-downloader.py --setup-password")
-    host = Host(cam["host"], username, password, use_https=False)
+    host = Host(cam["host"], username, password, use_https=cam.get("use_https", config_https) is True)
     try:
         await host.login()
         for cmd in COMMANDS:
@@ -47,7 +47,7 @@ def main():
     cam = next((c for c in config.get("cameras", []) if c["name"] == args.camera), None)
     if cam is None:
         sys.exit(f"Fehler: Kamera '{args.camera}' nicht in config.json")
-    asyncio.run(dump(cam, config["username"]))
+    asyncio.run(dump(cam, config["username"], config.get("use_https")))
 
 
 if __name__ == "__main__":

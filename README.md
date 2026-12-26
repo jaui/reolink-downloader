@@ -38,6 +38,9 @@ Kameras werden in `config.json` definiert:
 | `username`   | Benutzername (gemeinsam für alle Kameras)           |
 | `output_dir` | Standard-Ausgabeverzeichnis                        |
 | `stream`     | Stream-Typ: `main` (hohe Auflösung) oder `sub`    |
+| `use_https`  | optional, `true` = Kamera über HTTPS ansprechen (Standard: `false`); auch je Kamera möglich |
+
+**Verschlüsselung:** Ohne `use_https` laufen Anmeldung und Aufnahmen unverschlüsselt durch das Heimnetz. HTTPS muss an der Kamera eingeschaltet sein. In jedem Fall empfiehlt sich ein eigenes Kamera-Konto mit wenig Rechten.
 
 ## Ablauf (Flow)
 
@@ -47,8 +50,8 @@ Kameras werden in `config.json` definiert:
 3. Pro Kamera:
    a. Verbindung aufbauen (Login + Host-Daten laden)
    b. Zeitraum in einzelne Tage aufteilen
-      (API-Limit: max ~200 Ergebnisse pro Abfrage)
-   c. Tagesweise VOD-Dateien abfragen
+      (API-Limit: max ~200 Ergebnisse pro Abfrage; volle Tage werden weiter geteilt)
+   c. Tagesweise VOD-Dateien abfragen, bei Fehlern bis zu 3 Versuche
    d. Je nach Modus:
       --list:  Ergebnisse anzeigen (Statistik oder Einzelauflistung)
       default: Dateien herunterladen (1 MB Chunks, Fortschritt + ETA)
@@ -59,11 +62,16 @@ Kameras werden in `config.json` definiert:
 
 ```
 Für jede gefundene Aufnahme:
-  ├── Datei existiert bereits? → Überspringen (oder überschreiben mit --force)
-  ├── Zielverzeichnis anlegen: <output>/<kamera_ip>/<datum>/
+  ├── Wird noch aufgenommen (Ende vor weniger als 2 Minuten)? → Auslassen und melden
+  ├── Datei existiert bereits? → Überspringen (oder überschreiben mit --force);
+  │   ist sie kleiner als auf der Kamera, wird sie neu geladen
+  ├── Zielverzeichnis anlegen: <output>/<name>_<host>/<datum>/ (Sub-Stream: <name>_sub_<host>)
   ├── Datei herunterladen als: <datum>_<uhrzeit>.mp4
+  │   (weitere Aufnahme mit derselben Startsekunde bei der Zeitumstellung: <datum>_<uhrzeit>_2.mp4)
   └── Fortschritt anzeigen: [Nr/Gesamt %] [Speed, ETA] Dateiname
 ```
+
+Fällt eine Datei, ein Tag oder eine Kamera aus, läuft der Rest weiter. Was fehlt, steht am Ende der Ausgabe, der Rückgabecode ist dann 1. Reste abgebrochener Downloads (`.part`) werden beim nächsten Lauf gelöscht, wenn sie älter als ein Tag sind.
 
 **Listing-Verhalten:**
 - Mehr als 100 Aufnahmen → Tagesstatistik (Anzahl, Dauer, Größe pro Tag)
@@ -123,7 +131,7 @@ python reolink-downloader.py -d 2026-03-07 --force
 
 ### Abbrechen
 
-`Ctrl+C` beendet den Download nach der aktuellen Datei sauber.
+`Ctrl+C` beendet Auflisten und Download nach der aktuellen Abfrage bzw. Datei sauber, ein zweites `Ctrl+C` sofort.
 
 ## Dateistruktur der Downloads
 
@@ -139,6 +147,37 @@ downloads/
 └── cam2_192.168.1.41/
     └── ...
 ```
+
+Mit `"stream": "sub"` heißen die Kameraordner `cam1_sub_192.168.1.40` usw.; `cam1_192.168.1.40` ist dem Main-Stream vorbehalten.
+
+## Speicherdauer und Aufräumen (`cleanup.py`)
+
+Aufnahmen, Bildausschnitte, alle Kennzeichen-Lesungen (auch fremder Fahrzeuge) und Korrekturen bleiben **unbegrenzt** liegen; nichts wird automatisch gelöscht. Wer Videos von Hand löscht, behält Ausschnitte und Lesungen. Zum Aufräumen gibt es einen eigenen Befehl:
+
+```bash
+# Probelauf: zeigt nur, was gelöscht würde
+python cleanup.py --older-than 30 --what plates
+
+# wirklich löschen
+python cleanup.py --older-than 90 --what videos,events --delete
+```
+
+| Option | Bedeutung |
+|---|---|
+| `--older-than TAGE` | Pflicht: nur Aufnahmen, die älter sind (nach dem Datum im Dateinamen) |
+| `--what LISTE` | Pflicht: `videos` (Clips), `events` (Bildausschnitte und Erkennungen), `plates` (Kennzeichenbilder und Lesungen), `labels` (Korrekturen von Hand, nicht wiederherstellbar) |
+| `--delete` | wirklich löschen; ohne diesen Schalter ist es ein Probelauf |
+
+Gelöscht werden nur Dateien nach dem eigenen Namensschema im `output_dir`, Verknüpfungen werden nicht verfolgt. `detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
+
+## Tests
+
+```bash
+pip install pytest flask numpy opencv-python-headless
+python -m pytest tests
+```
+
+Die Tests laufen ohne Kamera, Netz, Passwortspeicher und Modelle. Einige brauchen ffmpeg und werden sonst übersprungen.
 
 ## Abhängigkeiten
 
@@ -166,7 +205,7 @@ Download: [ffmpeg-master-latest-win64-gpl-shared.zip](https://github.com/BtbN/FF
 ```
 1. Alle Videos eines Zeitraums einlesen (sortiert nach Zeitstempel im Dateinamen)
 2. Aus jedem Video die ersten N Frames extrahieren (mit absolutem Zeitstempel)
-3. Über den gesamten Zeitraum gleichmäßig verteilte Ziel-Zeitpunkte berechnen
+3. Gleichmäßig über die Tagesfenster verteilte Ziel-Zeitpunkte berechnen (Stunden dazwischen zählen nicht)
 4. Pro Ziel-Zeitpunkt den nächstgelegenen verfügbaren Frame wählen
 5. Frames per ffmpeg zu einem einzelnen Timelapse-Video zusammensetzen
 ```
@@ -176,14 +215,16 @@ Download: [ffmpeg-master-latest-win64-gpl-shared.zip](https://github.com/BtbN/FF
 ```
   --input-dir PATH       Eingabeverzeichnis (kann cam1/, cam1/cam1_IP/ oder c:\video.in\ sein)
   --output-dir PATH      Ausgabeverzeichnis (Standard: c:\video.out\timelapse)
-  --date YYYY-MM-DD      Einzelnes Datum (oder "all")
-  --from YYYY-MM-DD      Startdatum (zusammen mit --to)
-  --to   YYYY-MM-DD      Enddatum   (zusammen mit --from)
+  --date YYYY-MM-DD      Einzelnes Datum, Komma-Liste oder "all" (Standard: gestern)
+  --from YYYY-MM-DD      Startdatum (ohne --to: bis zum letzten vorhandenen Tag)
+  --to   YYYY-MM-DD      Enddatum   (ohne --from: ab dem ersten vorhandenen Tag)
   --frames-per-video N   Frames vom Anfang jedes Videos (Standard: 1)
   --duration SEC         Gewünschte Ausgabelänge in Sekunden (Standard: 10s pro Tag)
   --total-frames N       Feste Frameanzahl (überschreibt --duration)
   --day-start HH:MM      Beginn des Tagesfensters (Standard: 16:00)
   --day-end   HH:MM      Ende des Tagesfensters   (Standard: 21:00)
+                         Beginn nach dem Ende = über Mitternacht: 22:00 bis 06:00 ist die Nacht
+                         nach dem jeweiligen Datum
   --fps N                Framerate des Ausgabevideos (Standard: 10)
   --width / --height     Auflösung skalieren (Standard: original)
 ```
@@ -195,7 +236,7 @@ timelapse_{cam}_{datum}.mp4              # einzelner Tag
 timelapse_{cam}_{startdatum}_{enddatum}.mp4   # Zeitraum
 ```
 
-Der Kamera-Name (`cam1`, `cam2`, …) wird automatisch aus dem Pfad extrahiert.
+`{cam}` ist der Name des Kameraordners ohne die angehängte IP, z. B. `cam1`, `garage2` oder `garage2_sub`.
 
 ## Beispiele
 
@@ -234,7 +275,15 @@ c:\localapps\alpr\venv\Scripts\pip install torch --index-url https://download.py
 c:\localapps\alpr\venv\Scripts\pip install ultralytics "fast-alpr[onnx]" opencv-python-headless truststore lap
 ```
 
-Modelle liegen in `c:\localapps\alpr\models` (`yolo11n.pt`, fast-alpr-Modelle werden beim ersten Lauf dorthin geladen). ffmpeg wie beim Timelapse unter `c:\localapps\ffmpeg\bin`.
+Modelle liegen in `c:\localapps\alpr\models`. `detect.py` braucht dort `yolo11n.pt` (Erkennung) und `yolo11m.pt` (Prüfstufe), `plates_scan.py` nur `yolo11n.pt`. Ultralytics lädt beide Dateien beim ersten Zugriff in den aktuellen Ordner:
+
+```bash
+mkdir c:\localapps\alpr\models
+cd /d c:\localapps\alpr\models
+c:\localapps\alpr\venv\Scripts\python -c "from ultralytics import YOLO; YOLO('yolo11n.pt'); YOLO('yolo11m.pt')"
+```
+
+Die fast-alpr-Modelle werden beim ersten Lauf dorthin geladen. ffmpeg wie beim Timelapse unter `c:\localapps\ffmpeg\bin`.
 
 ## Ablauf
 
@@ -268,6 +317,13 @@ python camsettings.py --camera garage2
 
 Alle Schritte sind fortsetzbar (`done.txt` bzw. vorhandene Dateien werden übersprungen).
 
+- `fetch_clips.py` lädt weiter, wenn ein Tag oder Clip scheitert, nennt am Ende, was fehlt, und endet dann mit Rückgabecode 1. Es hört auf, bevor der Datenträger voll ist (200 MB Reserve).
+- Defekte oder unvollständige Clips meldet `detect.py` bzw. `plates_scan.py` als `FEHLER`; sie bleiben offen und werden nach erneutem Laden oder beim nächsten Start wieder versucht.
+- Je Ausgabeordner läuft nur eine Erkennung (Sperrdatei `.detect.lock`, `.plates.lock`). `--redo-persons` darf neben `--watch` laufen.
+- `--redo-persons` ersetzt nur die Klassen aus `--classes`; frühere Erkennungen anderer Klassen bleiben im Viewer.
+- `detect.py` schreibt seine Meldungen zusätzlich nach `<ausgabeordner>/detect.log`; daran erkennt der Viewer, ob die Erkennung läuft.
+- `plates_scan.py --camera` funktioniert mit mehreren Kameras: die Kamera steht in jeder Zeile und in `done.txt`. Alte `done.txt`-Einträge ohne Kamera gelten für alle Kameras.
+
 **Nachts** überstrahlt die IR-Beleuchtung die reflektierenden Kennzeichen; Lesungen gelingen praktisch nur bei Tageslicht oder im Farbmodus.
 
 ---
@@ -283,7 +339,7 @@ Kleine Web-App (Flask) zum Durchsehen der erkannten **Personen**, **Räder** und
 - Unsichere Erkennungen (Prüfstufe mit YOLO11m nicht bestätigt, sehr schwache oder sehr kurze Spuren) sind ausgeblendet und unter „Fehlalarme“ mit Badge „unsicher“ zu sehen; nachgeprüfte Spuren tragen „geprüft“
 - Korrekturen liegen in `downloads/detections/labels.db` (SQLite); die Erkennungsdateien bleiben unverändert
 - Responsiv (Handy: Detail als Vollbild), Zustand im URL-Hash (Zurück-Taste, Lesezeichen), Aktualisierung alle 60 s
-- Download-Fortschritt: Karte je laufendem `fetch_clips.py` (geladen/erkannt, MB/s, Restzeit, aktueller Clip, Erkennung aktiv?) und je Tag in der Tagesübersicht; Tage ohne Ereignisse erscheinen ebenfalls (Zeitverlauf lückenlos)
+- Download-Fortschritt: Karte je laufendem `fetch_clips.py` (geladen/erkannt, MB/s, Restzeit, aktueller Clip, Erkennung aktiv?, fehlgeschlagene Clips und Tage) und je Tag in der Tagesübersicht; Tage ohne Ereignisse erscheinen ebenfalls (Zeitverlauf lückenlos)
 - Darstellung: System / Hell (Sonne) / Dunkel (Mond), wird im Browser gemerkt
 
 ## Installation & Start
@@ -299,9 +355,11 @@ python viewer.py --host 0.0.0.0       # im LAN erreichbar (z. B. Handy), Zugriff
 |---|---|
 | `--port` | Port (Standard 8765) |
 | `--host` | Adresse (Standard 127.0.0.1; bei anderer Adresse ist ein Token nötig. Es wird einmal erzeugt, in der Windows-Anmeldeinformationsverwaltung gespeichert und bleibt über Neustarts gleich; der Link steht in der Startausgabe, z. B. `http://keller:8765/?token=…`, danach merkt sich der Browser es 30 Tage per Cookie) |
-| `--new-token` | neues Token erzeugen (alte Links/Cookies werden ungültig) |
+| `--new-token` | neues Token erzeugen (alte Links/Cookies werden ungültig); wirkt auch ohne `--host` |
 | `--det-dir` | Ordner mit den Erkennungsdaten (Standard `<output_dir>/detections`) |
-| `--plates-camera` | Kamera, zu der `plates/tracks.jsonl` gehört (Standard `garage2`) |
+| `--plates-camera` | Kamera, zu der Zeilen ohne Kameraangabe in `plates/tracks.jsonl` gehören (Standard `garage2`) |
+
+Ohne `--host` beantwortet der Viewer nur Aufrufe über `127.0.0.1`, `localhost` oder `[::1]`. Im LAN-Betrieb leitet der Link mit Token auf die Adresse ohne Token um; Links und Lesezeichen mit gültigem Token funktionieren weiter. Der Viewer nutzt HTTP: im selben Netz ist das Token mitlesbar.
 
 ## Watchlist
 
@@ -310,6 +368,8 @@ python viewer.py --host 0.0.0.0       # im LAN erreichbar (z. B. Handy), Zugriff
 ```json
 { "AB CD 123": "Beispielauto blau" }
 ```
+
+Umlaute werden beim Vergleich wie A, O, U behandelt. Ist die Datei fehlerhaft, gilt die letzte gültige Fassung weiter und der Viewer zeigt einen Hinweis.
 
 Treffer werden grün markiert: `exakt`, `teil` (Teil hinter dem Ortskürzel), `fuzzy` (1 Zeichen Abweichung) oder `neben` (Nebenlesung).
 
@@ -323,5 +383,7 @@ downloads/detections/
 └── plates/tracks.jsonl       # Kennzeichen-Lesungen (Main-Stream): video, reads[{t,text,conf,png}], veh_jpg, color
     plates/veh/*.jpg, plates/plates/*.png
 ```
+
+`done_v2.txt` enthält je Zeile den Clip und, durch Tabulator getrennt, die neu ausgewerteten Klassen. Fehlt diese Angabe (ältere Einträge), gelten nur Klassen als ersetzt, zu denen es neue Zeilen gibt; alte Personen ohne neue Entsprechung erscheinen als „unsicher“.
 
 Videos werden aus der Download-Ablage abgespielt, bevorzugt der Sub-Stream (`<name>_sub_<host>`, H.264). Main-Stream-Clips (H.265, 12 MP) kann der Browser meist nicht abspielen; dann wird ein Download-Link angezeigt.

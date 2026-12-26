@@ -6,7 +6,8 @@ Je Clip: ffmpeg dekodiert mit --fps Bildern/s, YOLO11n + ByteTrack verfolgt Fahr
 Fahrzeugbox >= --min-plate-area des Bildes groß ist, sucht fast-alpr im Ausschnitt in voller
 Auflösung nach Kennzeichen und liest sie. Tracks, die mindestens einmal --keep-area erreichen,
 landen in <out>/tracks.jsonl mit allen Lesungen; Bildausschnitte in <out>/veh/, Kennzeichen in
-<out>/plates/. Fortsetzbar über <out>/done.txt. Mehrheitslesung und Watchlist-Abgleich macht viewer.py.
+<out>/plates/. Fortsetzbar über <out>/done.txt. Mit --camera stehen Zeilen und done-Einträge mit dem
+Kameranamen in den Dateien, damit sich gleichnamige Clips mehrerer Kameras nicht mischen. Mehrheitslesung und Watchlist-Abgleich macht viewer.py.
 
 Läuft im ALPR-venv (c:\\localapps\\alpr\\venv: torch CPU, ultralytics, fast-alpr, truststore), z. B.:
     c:\\localapps\\alpr\\venv\\Scripts\\python plates_scan.py --camera garage2 --from 2026-11-17
@@ -14,7 +15,6 @@ Läuft im ALPR-venv (c:\\localapps\\alpr\\venv: torch CPU, ultralytics, fast-alp
 
 import argparse
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -25,7 +25,8 @@ truststore.inject_into_ssl()   # Python kann die Zertifikatskette dieses Rechner
 
 import numpy as np  # noqa: E402
 
-from timelapse import FFMPEG, FFPROBE  # noqa: E402
+from clip_common import (append_lines, find_clips, lock_folder, probe_video, raw_frames,  # noqa: E402
+                         save_image)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
@@ -77,19 +78,11 @@ def camera_paths(name: str) -> tuple[Path, Path]:
 def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
     import cv2
     from ultralytics import YOLO
-    info = json.loads(subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                                      "stream=width,height", "-of", "json", str(video)],
-                                     capture_output=True, text=True).stdout)
-    W, H = info["streams"][0]["width"], info["streams"][0]["height"]
-    proc = subprocess.Popen([FFMPEG, "-v", "error", "-i", str(video), "-vf", f"fps={args.fps}", "-f", "rawvideo",
-                             "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
+    W, H, duration = probe_video(video)
     yolo = YOLO(str(args.models / "yolo11n.pt"))
-    stem = video.stem
+    stem = f"{args.camera}_{video.stem}" if args.camera else video.stem      # Namen der Bilddateien
     tracks, i = {}, 0
-    while True:
-        b = proc.stdout.read(W * H * 3)
-        if len(b) < W * H * 3:
-            break
+    for b in raw_frames(video, args.fps, W, H, duration):
         f = np.frombuffer(b, np.uint8).reshape(H, W, 3)
         t = i / args.fps
         i += 1
@@ -117,26 +110,36 @@ def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
                 px2, py2 = min(bb.x2 + pw // 10, crop.shape[1]), min(bb.y2 + ph // 5, crop.shape[0])
                 pr = alpr.ocr.predict(crop[max(bb.y1, 0):bb.y2, max(bb.x1, 0):bb.x2])
                 png = f"{stem}_tr{tid}_t{t:05.1f}.png"
-                cv2.imwrite(str(out / "plates" / png), crop[py1:py2, px1:px2])
+                save_image(out / "plates" / png, crop[py1:py2, px1:px2])
                 conf = float(np.mean(pr.confidence)) if pr and pr.confidence else 0.0
                 tr["reads"].append({"t": t, "text": pr.text if pr else "", "conf": round(conf, 3),
                                     "det_conf": round(float(d.confidence), 3), "plate_w": int(pw), "png": png})
-    proc.wait()
 
     kept = []
-    with open(out / "tracks.jsonl", "a", encoding="utf-8") as fh:
-        for tid, tr in tracks.items():
-            if tr["max_area"] < args.keep_area:
-                continue
-            best = tr.pop("best")
-            veh = f"{stem}_tr{tid}.jpg"
-            s = min(800 / max(best.shape[:2]), 1)
-            cv2.imwrite(str(out / "veh" / veh), cv2.resize(best, None, fx=s, fy=s))
-            tr.update(video=video.name, track=tid, color=color_name(best), veh_jpg=veh,
-                      max_area=round(tr["max_area"], 4))
-            fh.write(json.dumps(tr) + "\n")
-            kept.append(tr)
+    for tid, tr in tracks.items():
+        if tr["max_area"] < args.keep_area:
+            continue
+        best = tr.pop("best")
+        veh = f"{stem}_tr{tid}.jpg"
+        s = min(800 / max(best.shape[:2]), 1)
+        save_image(out / "veh" / veh, cv2.resize(best, None, fx=s, fy=s))
+        tr.update(video=video.name, track=tid, color=color_name(best), veh_jpg=veh,
+                  max_area=round(tr["max_area"], 4), **({"camera": args.camera} if args.camera else {}))
+        kept.append(tr)
+    # In einem Schritt anhängen: ein Abbruch hinterlässt keine halben Clips
+    append_lines(out / "tracks.jsonl", [json.dumps(tr) for tr in kept])
     return i, kept
+
+
+def open_clips(videos: list[Path], donef: Path, camera: str | None) -> list[Path]:
+    """Noch nicht bearbeitete Clips. done.txt: '<datei>' (alte Einträge und Läufe ohne --camera)
+    oder '<datei><Tab><kamera>'. Einträge ohne Kamera gelten für jede Kamera, damit alte Clips
+    nicht ein zweites Mal ausgewertet werden."""
+    done = set()
+    for line in donef.read_text(encoding="utf-8").splitlines() if donef.exists() else []:
+        name, _, cam = line.partition("\t")
+        done.add((name.strip(), cam.strip()))
+    return [v for v in videos if (v.name, "") not in done and (v.name, camera or "") not in done]
 
 
 def main():
@@ -165,16 +168,13 @@ def main():
     for d in (out, out / "veh", out / "plates"):
         d.mkdir(parents=True, exist_ok=True)
 
-    videos = []
-    for ip in inputs:
-        videos += sorted(ip.glob("*/*.mp4")) if ip.is_dir() else [ip]
-    videos = [v for v in videos if v.suffix == ".mp4"
-              and (not args.date_from or v.parent.name >= args.date_from)
-              and (not args.date_to or v.parent.name <= args.date_to)]
+    lock = lock_folder(out, "plates")
+    if lock is None:
+        sys.exit(f"Fehler: Für {out} läuft schon eine Kennzeichen-Auswertung.")
 
+    videos = find_clips(inputs, args.date_from, args.date_to)
     donef = out / "done.txt"
-    done = set(donef.read_text().split()) if donef.exists() else set()
-    todo = [v for v in videos if v.name not in done]
+    todo = open_clips(videos, donef, args.camera)
     print(f"{len(todo)} von {len(videos)} Clips zu bearbeiten")
     if not todo:
         return
@@ -184,10 +184,9 @@ def main():
         try:
             frames, kept = process(video, out, alpr, args)
         except Exception as e:
-            print(f"{video.name}: FEHLER {type(e).__name__}: {e}", flush=True)
+            print(f"{video.name}: FEHLER {type(e).__name__}: {e} - Clip bleibt offen", flush=True)
             continue
-        with open(donef, "a") as fh:
-            fh.write(video.name + "\n")
+        append_lines(donef, [f"{video.name}\t{args.camera}" if args.camera else video.name])
         print(f"{video.name}: {frames} Bilder, {len(kept)} Fahrzeug(e), "
               f"{sum(len(t['reads']) for t in kept)} Lesungen, {time.time() - t0:.0f}s", flush=True)
 

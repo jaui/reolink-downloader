@@ -2,4 +2,5 @@ venv/
 downloads/
 __pycache__/
 *.pyc
+.pytest_cache/
 watchlist.json

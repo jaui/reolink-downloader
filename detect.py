@@ -29,7 +29,7 @@ Läuft im ALPR-venv (c:\\localapps\\alpr\\venv: torch CPU, ultralytics, opencv),
 import argparse
 import json
 import math
-import subprocess
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,11 +38,13 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from timelapse import FFMPEG, FFPROBE
+from clip_common import (ClipError, append_lines, find_clips, lock_folder, probe_video, raw_frames, read_done,
+                         read_jsonl, save_image)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
 DEFAULT_MODELS = Path(r"c:\localapps\alpr\models")
+LOG_MAX = 5 << 20           # detect.log beim Start ab dieser Größe nach detect.log.1 verschieben
 FORMAT = 2
 
 NAMES = {0: "person", 1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
@@ -54,6 +56,8 @@ IR_MAX_SATURATION = 12      # mittlere Sättigung darunter = IR-/Graubild
 # Zusammenführen zerfallener Spuren (ByteTrack vergibt nach Verdeckung neue IDs)
 MERGE_GAP_S = 4.0           # max. Lücke zwischen Ende der einen und Anfang der nächsten Spur
 MERGE_DIST = 1.0            # max. Abstand der Boxmitten, relativ zur Boxdiagonale
+MERGE_DIST_STILL = 0.4      # dito, wenn eine der Spuren steht (sonst würden Nachbarautos verbunden)
+STILL_S, STILL_MOVE = 1.0, 0.15      # steht = so lange zu sehen und höchstens so weit bewegt (rel. zur Diagonale)
 MERGE_SIZE_RATIO = 3.0      # max. Flächenverhältnis der Anschluss-Boxen
 
 # Prüfstufe (kalibriert 2026-11-20 an 142 Rad- und 92 Personen-Kandidaten, Sichtprüfung):
@@ -95,13 +99,7 @@ def camera_paths(name: str) -> tuple[Path, Path]:
     sys.exit(f"Fehler: Kamera '{name}' nicht in config.json")
 
 
-def collect(inputs: list[Path], date_from: str | None, date_to: str | None) -> list[Path]:
-    """Ordner (mit Datumsordnern darunter) oder einzelne Dateien; .part-Dateien fallen weg."""
-    videos = []
-    for p in inputs:
-        videos += sorted(p.glob("*/*.mp4")) if p.is_dir() else [p]
-    return [v for v in videos if v.suffix == ".mp4"
-            and (not date_from or v.parent.name >= date_from) and (not date_to or v.parent.name <= date_to)]
+
 
 
 def context_crop(f: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> tuple[np.ndarray, list[float]]:
@@ -121,10 +119,32 @@ def iou(a, b) -> float:
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-9)
 
 
-def center_path(traj: list) -> float:
-    """Bewegung = größte Entfernung der Boxmitte vom Startpunkt (normiert, |dx| + |dy|)."""
+def center_path(traj: list, seams: tuple | list = ()) -> float:
+    """Bewegung = größte Entfernung der Boxmitte vom Startpunkt (normiert, |dx| + |dy|).
+
+    seams: Stellen in traj, an denen Bruchstücke verbunden wurden; der Sprung dort zählt nicht."""
+    pts = [((p[1] + p[3]) / 2, (p[2] + p[4]) / 2) for p in traj]
+    ox, oy = pts[0]             # wandert an jeder Nahtstelle um den Sprung mit
+    best = 0.0
+    for i, (x, y) in enumerate(pts):
+        if i in seams:
+            ox, oy = ox + x - pts[i - 1][0], oy + y - pts[i - 1][1]
+        best = max(best, abs(x - ox) + abs(y - oy))
+    return best
+
+
+def is_still(traj: list, W: int, H: int) -> bool:
+    """Steht das Objekt nachweislich? Zu kurze Bruchstücke gelten als unbekannt (False)."""
+    if traj[-1][0] - traj[0][0] < STILL_S:
+        return False
     x0, y0 = (traj[0][1] + traj[0][3]) / 2, (traj[0][2] + traj[0][4]) / 2
-    return max(abs((p[1] + p[3]) / 2 - x0) + abs((p[2] + p[4]) / 2 - y0) for p in traj)
+    diag = math.hypot((traj[0][3] - traj[0][1]) * W, (traj[0][4] - traj[0][2]) * H)
+    return all(math.hypot(((p[1] + p[3]) / 2 - x0) * W, ((p[2] + p[4]) / 2 - y0) * H) <= STILL_MOVE * diag
+               for p in traj)
+
+
+def either_still(a: dict, b: dict, W: int, H: int) -> bool:
+    return is_still(a["traj"][a.get("seg", 0):], W, H) or is_still(b["traj"], W, H)
 
 
 def can_join(a: dict, b: dict, W: int, H: int) -> float | None:
@@ -139,7 +159,7 @@ def can_join(a: dict, b: dict, W: int, H: int) -> float | None:
         return None
     d = math.dist(((pa[0] + pa[2]) / 2, (pa[1] + pa[3]) / 2), ((qa[0] + qa[2]) / 2, (qa[1] + qa[3]) / 2))
     diag = max(math.hypot(pa[2] - pa[0], pa[3] - pa[1]), math.hypot(qa[2] - qa[0], qa[3] - qa[1]))
-    return d / diag if d <= MERGE_DIST * diag else None
+    return d / diag if d <= (MERGE_DIST_STILL if either_still(a, b, W, H) else MERGE_DIST) * diag else None
 
 
 def merge_tracks(tracks: dict, W: int, H: int) -> list[dict]:
@@ -157,6 +177,9 @@ def merge_tracks(tracks: dict, W: int, H: int) -> list[dict]:
             _, b = min(cands, key=lambda x: x[0])
             used.add(id(b))
             a["merged"] = a.get("merged", [a["track"]]) + b.get("merged", [b["track"]])
+            if either_still(a, b, W, H):
+                a.setdefault("seams", []).append(len(a["traj"]))
+            a["seg"] = len(a["traj"])       # Beginn des letzten Bruchstücks
             a["traj"] += b["traj"]
             a["t_last"], a["n"] = b["t_last"], a["n"] + b["n"]
             a["confs"] += b["confs"]
@@ -189,18 +212,10 @@ def needs_verify(tr: dict) -> bool:
 
 
 def process(video: Path, out: Path, classes: list[int], fps: float, model: Path, verifier: Verifier) -> tuple[int, int]:
-    info = json.loads(subprocess.run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
-                                      "stream=width,height", "-of", "json", str(video)],
-                                     capture_output=True, text=True).stdout)
-    W, H = info["streams"][0]["width"], info["streams"][0]["height"]
-    proc = subprocess.Popen([FFMPEG, "-v", "error", "-i", str(video), "-vf", f"fps={fps}", "-f", "rawvideo",
-                             "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
+    W, H, duration = probe_video(video)
     yolo = YOLO(str(model))   # neue Instanz je Clip = Tracker zurückgesetzt
     tracks, i = {}, 0
-    while True:
-        b = proc.stdout.read(W * H * 3)
-        if len(b) < W * H * 3:
-            break
+    for b in raw_frames(video, fps, W, H, duration):
         f = np.frombuffer(b, np.uint8).reshape(H, W, 3)
         t = i / fps
         i += 1
@@ -228,31 +243,64 @@ def process(video: Path, out: Path, classes: list[int], fps: float, model: Path,
                 ctx, ctx_box = context_crop(f, x1, y1, x2, y2)
                 tr.update(max_area=area, best_t=t, best=f[max(y1, 0):y2, max(x1, 0):x2].copy(),
                           box=[x1 / W, y1 / H, x2 / W, y2 / H], ctx=ctx, ctx_box=ctx_box)
-    proc.wait()
 
     key = f"{video.parent.name}/{video.name}"
-    kept = 0
-    with open(out / "events.jsonl", "a", encoding="utf-8") as fh:
-        for tr in merge_tracks(tracks, W, H):
-            if tr["max_area"] < KEEP[tr["cls"]] or tr["n"] < 2:
-                continue
-            kept += 1
-            if needs_verify(tr):
-                tr["verify"] = verifier(tr)
-            best = tr.pop("best")
-            tr.pop("ctx"), tr.pop("ctx_box")
-            confs = sorted(tr.pop("confs"), reverse=True)[:3]
-            crop = f"{video.parent.name}_{video.stem}_{tr['cls']}{tr['track']}.jpg"
-            cv2.imwrite(str(out / "crops" / crop), best)
-            tr.update(v=FORMAT, video=key, crop=crop, max_area=round(tr["max_area"], 4),
-                      path=round(center_path(tr["traj"]), 3), max_conf=round(tr["max_conf"], 2),
-                      conf_track=round(sum(confs) / len(confs), 2), W=W, H=H)
-            fh.write(json.dumps(tr) + "\n")
-    return i, kept
+    lines = []
+    for tr in merge_tracks(tracks, W, H):
+        if tr["max_area"] < KEEP[tr["cls"]] or tr["n"] < 2:
+            continue
+        if needs_verify(tr):
+            tr["verify"] = verifier(tr)
+        best = tr.pop("best")
+        tr.pop("ctx"), tr.pop("ctx_box"), tr.pop("seg", None)
+        seams = tr.pop("seams", ())
+        confs = sorted(tr.pop("confs"), reverse=True)[:3]
+        # Formatversion im Namen: sonst zeigt der Browser nach einer Neuauswertung noch das alte Bild
+        crop = f"{video.parent.name}_{video.stem}_{tr['cls']}{tr['track']}_v{FORMAT}.jpg"
+        save_image(out / "crops" / crop, best)
+        tr.update(v=FORMAT, video=key, crop=crop, max_area=round(tr["max_area"], 4),
+                  path=round(center_path(tr["traj"], seams), 3), max_conf=round(tr["max_conf"], 2),
+                  conf_track=round(sum(confs) / len(confs), 2), W=W, H=H,
+                  at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        lines.append(json.dumps(tr))
+    # Erst wenn alles berechnet ist, in einem Schritt anhängen: ein Abbruch hinterlässt keine halben Clips
+    append_lines(out / "events.jsonl", lines)
+    return i, len(lines)
 
 
-def read_done(f: Path) -> set[str]:
-    return set(f.read_text().split()) if f.exists() else set()
+def group_names(classes: list[int]) -> str:
+    """Vollständig ausgewertete Klassengruppen, z. B. 'person,bike' (steht in done_v2.txt)."""
+    return ",".join(g for g, ids in GROUPS.items() if set(ids) <= set(classes))
+
+
+_log_file: Path | None = None
+
+
+def open_log(path: Path) -> None:
+    """Meldungen zusätzlich nach detect.log schreiben (viewer.py zeigt damit, ob die Erkennung läuft)."""
+    global _log_file
+    try:
+        if path.exists():
+            if os.path.samestat(os.fstat(sys.stdout.fileno()), path.stat()):
+                return      # Ausgabe ist schon dorthin umgeleitet
+            if path.stat().st_size > LOG_MAX:
+                path.replace(path.with_name(path.name + ".1"))
+    except (OSError, ValueError):
+        pass
+    _log_file = path
+
+
+def log(text: str) -> None:
+    print(text, flush=True)
+    if _log_file:
+        try:
+            with open(_log_file, "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+        except OSError:
+            pass
+
+
+_bad_clips: dict = {}       # defekte Clips dieses Laufs -> (Größe, Änderungszeit)
 
 
 def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
@@ -262,27 +310,36 @@ def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
         # Neu im Format v2: schon bearbeitete Clips mit Personen (Radfahrer sind auch Personen)
         with_person = set()
         if (out / "events.jsonl").exists():
-            with open(out / "events.jsonl", encoding="utf-8") as fh:
-                with_person = {json.loads(l)["video"] for l in fh if '"person"' in l}
+            with_person = {r.get("video") for r in read_jsonl(out / "events.jsonl") if r.get("cls") == "person"}
         todo = lambda key: key in done and key in with_person and key not in done_v2   # noqa: E731
     else:
         todo = lambda key: key not in done   # noqa: E731
     n = 0
-    for video in collect(inputs, args.date_from, args.date_to):
+    for video in find_clips(inputs, args.date_from, args.date_to):
         key = f"{video.parent.name}/{video.name}"
         if not todo(key):
             continue
+        try:
+            stat = video.stat()
+        except OSError:
+            continue        # inzwischen gelöscht
+        state = (stat.st_size, stat.st_mtime_ns)
+        if _bad_clips.get(key) == state:
+            continue        # defekt und seitdem unverändert: erst nach neuem Laden oder Neustart wieder
         t0 = time.time()
         try:
             frames, kept = process(video, out, args.classes, args.fps, args.models / "yolo11n.pt", verifier)
         except Exception as e:
-            print(f"{key}: FEHLER {type(e).__name__}: {e}", flush=True)
+            if isinstance(e, ClipError):
+                _bad_clips[key] = state
+            log(f"{key}: FEHLER {type(e).__name__}: {e} - Clip bleibt offen")
             continue
-        for name in ("done_v2.txt",) if key in done else ("done.txt", "done_v2.txt"):
-            with open(out / name, "a") as fh:
-                fh.write(key + "\n")
+        # Hinter dem Clip die ausgewerteten Klassen: der Viewer ersetzt nur deren ältere Zeilen
+        append_lines(out / "done_v2.txt", [f"{key}\t{group_names(args.classes)}"])
+        if key not in done:
+            append_lines(out / "done.txt", [key])
         n += 1
-        print(f"{key}: {frames} Bilder, {kept} Track(s), {time.time() - t0:.1f}s", flush=True)
+        log(f"{key}: {frames} Bilder, {kept} Track(s), {time.time() - t0:.1f}s")
     return n
 
 
@@ -311,15 +368,20 @@ def main():
     if not inputs or not out:
         p.error("--camera oder Eingaben + --out angeben")
     if not (args.models / VERIFY_MODEL).exists():
-        p.error(f"Prüfmodell fehlt: {args.models / VERIFY_MODEL}")
+        p.error(f"Prüfmodell fehlt: {args.models / VERIFY_MODEL} (Bezug: siehe README, Abschnitt Werkzeuge)")
     (out / "crops").mkdir(parents=True, exist_ok=True)
+    # --redo-persons bearbeitet andere Clips als der normale Lauf und darf daneben laufen
+    lock = lock_folder(out, "redo" if args.redo_persons else "detect")
+    if lock is None:
+        sys.exit(f"Fehler: Für {out} läuft schon eine Erkennung.")
+    open_log(out / "detect.log")
     verifier = Verifier(args.models)
 
     while True:
         n = run_pass(args, inputs, out, verifier)
         if not args.watch:
             break
-        print(f"Durchlauf fertig {time.strftime('%H:%M:%S')}: {n} neue Clips", flush=True)
+        log(f"Durchlauf fertig {time.strftime('%H:%M:%S')}: {n} neue Clips")
         time.sleep(args.watch)
 
 

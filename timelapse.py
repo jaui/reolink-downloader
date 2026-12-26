@@ -25,8 +25,8 @@ FFPROBE = r"c:\localapps\ffmpeg\bin\ffprobe.exe"
 INPUT_DIR   = r"c:\video.in"  # parent of camera folders (or camera folder directly)
 OUTPUT_DIR  = r"c:\video.out\timelapse"
 
-# Which date(s) to process — "all" or e.g. "2026-02-12" or ["2026-02-12","2026-02-13"]
-DATE = "2026-02-12"
+# Which date(s) to process — "all", e.g. "2026-02-12" or "2026-02-12,2026-02-13"; None = yesterday
+DATE = None
 
 # How many frames to grab from the beginning of each video
 FRAMES_PER_VIDEO = 1
@@ -35,7 +35,8 @@ FRAMES_PER_VIDEO = 1
 # Override with --total-frames to set an exact frame count instead.
 OUTPUT_DURATION = 30
 
-# Day window to consider (inclusive); set to None for auto (first–last video)
+# Day window to consider (inclusive); set to None for auto (first–last video).
+# A start later than the end spans midnight: 22:00-06:00 is the night after each date.
 DAY_START = "16:00"   # e.g. "06:00"  or None
 DAY_END   = "21:00"   # e.g. "22:00"  or None
 
@@ -44,8 +45,9 @@ OUTPUT_FPS    = 10
 OUTPUT_WIDTH  = None   # set to None to keep original
 OUTPUT_HEIGHT = None   # set to None to keep original
 
-# Video filename timestamp pattern: 2026-02-12_17-14-18.mp4
-FILENAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})\.mp4$", re.IGNORECASE)
+# Video filename timestamp pattern: 2026-02-12_17-14-18.mp4 (_2 etc. before .mp4: same second
+# recorded twice when the clocks go back)
+FILENAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})(?:_\d+)?\.mp4$", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------
 
@@ -97,15 +99,34 @@ def collect_frames(date_dir: Path, frames_per_video: int) -> list[tuple[datetime
     return frames
 
 
+def spread_targets(windows: list[tuple[datetime, datetime]], total: int) -> list[datetime]:
+    """`total` evenly spaced times inside the windows; the gaps between windows (nights) don't count."""
+    spans = [max((hi - lo).total_seconds(), 0) for lo, hi in windows]
+    # A day with a single frame has no span; give it one step so that it still gets a target
+    step = sum(spans) / max(total - 1 - spans.count(0), 1) or 1
+    weights = [s or step for s in spans]
+    length = sum(weights)
+    targets: list[datetime] = []
+    begin, k = 0.0, 0
+    for n, ((lo, hi), weight) in enumerate(zip(windows, weights)):
+        while k < total and ((pos := length * k / (total - 1)) < begin + weight or n == len(windows) - 1):
+            targets.append(min(lo + timedelta(seconds=pos - begin), hi))
+            k += 1
+        begin += weight
+    return targets
+
+
 def select_evenly(
     frames: list[tuple[datetime, Path, int]],
     total: int,
     day_start: datetime | None,
     day_end: datetime | None,
+    windows: list[tuple[datetime, datetime]] | None = None,
 ) -> list[tuple[datetime, Path, int]]:
     """
     From all candidate frames, pick `total` that are as evenly distributed
-    over [day_start, day_end] as possible.
+    over [day_start, day_end] as possible. With `windows` (one per day), the
+    target times are spread over these windows only.
     """
     if not frames:
         return []
@@ -118,7 +139,7 @@ def select_evenly(
         return frames[:total]
 
     # Build target times
-    targets = [t0 + timedelta(seconds=span * i / (total - 1)) for i in range(total)]
+    targets = spread_targets(windows or [(t0, t1)], total)
 
     # For each target, find the closest frame
     selected_indices: set[int] = set()
@@ -173,8 +194,21 @@ def build_timelapse(frame_dir: Path, output_path: Path, fps: int, width: int | N
     subprocess.run(cmd, check=True)
 
 
+def over_midnight() -> bool:
+    """Does the day window start in the evening and end the next morning?"""
+    if not DAY_START or not DAY_END:
+        return False
+    return datetime.strptime(DAY_START, "%H:%M") > datetime.strptime(DAY_END, "%H:%M")
+
+
 def collect_frames_for_date(date_str: str) -> list[tuple[datetime, Path, int]]:
     date_dir = Path(INPUT_DIR) / date_str
+    if over_midnight():
+        lo = datetime.strptime(f"{date_str} {DAY_START}", "%Y-%m-%d %H:%M")
+        next_day = f"{lo + timedelta(days=1):%Y-%m-%d}"
+        hi = datetime.strptime(f"{next_day} {DAY_END}", "%Y-%m-%d %H:%M")
+        dirs = [d for d in (date_dir, date_dir.with_name(next_day)) if d.is_dir()]
+        return [f for d in dirs for f in collect_frames(d, FRAMES_PER_VIDEO) if lo <= f[0] <= hi]
     if not date_dir.is_dir():
         print(f"  Skipping {date_str}: directory not found")
         return []
@@ -207,6 +241,12 @@ def build_output(selected: list[tuple[datetime, Path, int]], output_path: Path) 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         build_timelapse(tmp_path, output_path, OUTPUT_FPS, OUTPUT_WIDTH, OUTPUT_HEIGHT)
         print(f"  Done: {output_path}")
+
+
+def camera_label(input_root: Path) -> str:
+    """Camera name for the output filename: folder name without the trailing _<ip>."""
+    name = re.sub(r"_\d+\.\d+\.\d+\.\d+$", "", input_root.name)
+    return re.sub(r'[<>:"/\\|?*]', "", name)
 
 
 def find_date_roots(path: Path, max_depth: int = 5) -> list[Path]:
@@ -253,7 +293,7 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--date", default=DATE,
-                   help='Date to process: "all", "YYYY-MM-DD", or comma-separated list')
+                   help='Date to process: "all", "YYYY-MM-DD", or comma-separated list (None = yesterday)')
     p.add_argument("--from", dest="date_from", default=None, metavar="YYYY-MM-DD",
                    help="Process dates from this date (inclusive)")
     p.add_argument("--to", dest="date_to", default=None, metavar="YYYY-MM-DD",
@@ -302,12 +342,7 @@ def main() -> None:
     INPUT_DIR = str(input_root)
     print(f"Input root: {input_root}")
 
-    # Extract camera label (e.g. "cam1") from path components
-    cam_re = re.compile(r"(cam\d+)", re.IGNORECASE)
-    cam_label = next(
-        (cam_re.search(p).group(1) for p in input_root.parts if cam_re.search(p)),
-        None,
-    )
+    cam_label = camera_label(input_root)
 
     all_dates = sorted(
         d.name for d in input_root.iterdir()
@@ -319,11 +354,11 @@ def main() -> None:
         hi = args.date_to   or "9999-99-99"
         dates = [d for d in all_dates if lo <= d <= hi]
     else:
-        date_arg = args.date
+        date_arg = args.date or f"{datetime.now() - timedelta(days=1):%Y-%m-%d}"
         if date_arg == "all":
             dates = all_dates
         elif "," in date_arg:
-            dates = [d.strip() for d in date_arg.split(",")]
+            dates = sorted({d.strip() for d in date_arg.split(",") if d.strip()})
         else:
             dates = [date_arg]
 
@@ -331,10 +366,13 @@ def main() -> None:
 
     # Collect all candidate frames across all dates
     all_frames: list[tuple[datetime, Path, int]] = []
+    windows: list[tuple[datetime, datetime]] = []
     for date_str in dates:
         frames = collect_frames_for_date(date_str)
         print(f"  {date_str}: {len(frames)} candidate frames")
         all_frames.extend(frames)
+        if frames:
+            windows.append((frames[0][0], frames[-1][0]))
 
     # Resolve output duration and frame count (after dates are known)
     if args.total_frames is not None:
@@ -346,10 +384,10 @@ def main() -> None:
     print(f"\nTotal candidate frames: {len(all_frames)}")
     print(f"Target: {TOTAL_OUTPUT_FRAMES} frames  =>  {TOTAL_OUTPUT_FRAMES / OUTPUT_FPS:.1f}s @ {OUTPUT_FPS}fps")
 
-    # Select evenly across the full time span
+    # Select evenly across the recorded part of each day window
     t0 = all_frames[0][0]  if all_frames else None
     t1 = all_frames[-1][0] if all_frames else None
-    selected = select_evenly(all_frames, TOTAL_OUTPUT_FRAMES, t0, t1)
+    selected = select_evenly(all_frames, TOTAL_OUTPUT_FRAMES, t0, t1, windows)
     print(f"Selected {len(selected)} evenly distributed frames")
 
     if not selected:

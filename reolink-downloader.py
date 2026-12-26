@@ -8,6 +8,7 @@ Passwörter werden sicher im Windows Credential Manager gespeichert.
 import argparse
 import asyncio
 import json
+import locale
 import signal
 import sys
 import time
@@ -16,13 +17,20 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import aiohttp
 import keyring
 from reolink_aio.api import Host
 from reolink_aio.exceptions import ReolinkError
 
+from clip_common import (LIST_RETRIES, clip_files, disk_full, error_text, list_vods, remove_old_parts,
+                         still_recording, unique_vods)
+
 KEYRING_SERVICE = "reolink-downloader"
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
+
+# Fehler, die nur die betroffene Datei, den Tag oder die Kamera ausfallen lassen
+CAMERA_ERRORS = (ReolinkError, aiohttp.ClientError, asyncio.TimeoutError, OSError)
 
 # Globales Flag für sauberes Beenden bei Ctrl+C
 _shutdown = False
@@ -33,8 +41,11 @@ def load_config() -> dict:
     if not CONFIG_PATH.exists():
         print(f"Fehler: {CONFIG_PATH} nicht gefunden.")
         sys.exit(1)
-    with open(CONFIG_PATH, "r") as f:
-        return json.load(f)
+    try:
+        text = CONFIG_PATH.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        text = CONFIG_PATH.read_text(encoding=locale.getpreferredencoding(False))      # ältere Datei in der Windows-Zeichensatztabelle
+    return json.loads(text)
 
 
 def get_credentials(username: str) -> tuple[str, str]:
@@ -71,10 +82,19 @@ async def connect_camera(
     cam_name = cam_config["name"]
     channel = cam_config.get("channel", 0)
 
-    host = Host(host_ip, username, password, use_https=False, stream=stream)
-    await host.login()
-    await host.get_host_data()
+    host = Host(host_ip, username, password, use_https=cam_config.get("use_https") is True, stream=stream)
+    try:
+        await host.login()
+        await host.get_host_data()
+    except BaseException:
+        await logout(host)      # der Aufrufer kennt den Host noch nicht
+        raise
     return host, cam_name, host_ip, channel
+
+
+def camera_dir(output_dir: Path, cam_name: str, host_ip: str, stream: str) -> Path:
+    """Kameraordner: Main-Stream <name>_<host>, Sub-Stream <name>_sub_<host> (wie fetch_clips.py)."""
+    return output_dir / f"{cam_name}{'_sub' if stream == 'sub' else ''}_{host_ip}"
 
 
 def _day_ranges(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
@@ -89,6 +109,49 @@ def _day_ranges(start: datetime, end: datetime) -> list[tuple[datetime, datetime
     return ranges
 
 
+async def logout(host: Host) -> None:
+    """Abmelden; ein Fehler dabei darf das Ergebnis nicht überdecken."""
+    try:
+        await host.logout()
+    except Exception as e:
+        print(f"  Hinweis: Abmelden fehlgeschlagen ({error_text(e)})")
+
+
+async def query_days(
+    host: Host,
+    channel: int,
+    day_ranges: list[tuple[datetime, datetime]],
+    stream: str | None,
+    problems: list[str],
+    cam_name: str,
+    progress: bool,
+) -> list:
+    """Aufnahmen tagesweise abfragen (API-Limit: ~200 Ergebnisse pro Abfrage).
+
+    Nicht abfragbare Tage werden gemeldet und in problems vermerkt."""
+    vods = []
+    ok = True
+    for i, (d_start, d_end) in enumerate(day_ranges):
+        if _shutdown:
+            break
+        try:
+            # Ist die Kamera schon am Vortag ausgefallen, nicht jeden weiteren Tag mehrfach versuchen
+            found, problem = await list_vods(host, channel, d_start, d_end, stream, LIST_RETRIES if ok else 1)
+            vods.extend(found)
+            ok = True
+            if problem:
+                print(f"  WARNUNG: {d_start:%Y-%m-%d}: {problem}")
+                problems.append(f"{cam_name}: {d_start:%Y-%m-%d} {problem}")
+        except CAMERA_ERRORS as e:
+            ok = False
+            print(f"  FEHLER: {d_start:%Y-%m-%d} konnte nicht abgefragt werden: {error_text(e)}")
+            problems.append(f"{cam_name}: {d_start:%Y-%m-%d} nicht abgefragt")
+        # Fortschritt anzeigen
+        if progress and ((i + 1) % 30 == 0 or i == len(day_ranges) - 1):
+            print(f"  Suche... {i + 1}/{len(day_ranges)} Tage, {len(vods)} Aufnahme(n) bisher")
+    return unique_vods(vods)
+
+
 async def list_camera(
     cam_config: dict,
     username: str,
@@ -96,10 +159,12 @@ async def list_camera(
     start: datetime,
     end: datetime,
     stream: str,
+    problems: list[str] | None = None,
 ) -> None:
-    """Aufnahmen einer Kamera auflisten."""
+    """Aufnahmen einer Kamera auflisten. Nicht abfragbare Tage landen in problems."""
     from collections import defaultdict
 
+    problems = problems if problems is not None else []
     host = None
     try:
         host, cam_name, host_ip, channel = await connect_camera(cam_config, username, password, stream)
@@ -109,41 +174,21 @@ async def list_camera(
         print(f"Zeitraum: {start.strftime('%Y-%m-%d %H:%M')} bis {end.strftime('%Y-%m-%d %H:%M')}")
         print(f"{'='*60}")
 
-        # Tagesweise abfragen (API-Limit: ~200 Ergebnisse pro Abfrage)
         # Beide Stream-Typen prüfen falls im gewählten nichts gefunden wird
-        all_vod_files = []
         day_ranges = _day_ranges(start, end)
-        search_stream = None  # None = Host-Default
-
-        for i, (d_start, d_end) in enumerate(day_ranges):
-            try:
-                _statuses, vod_files = await host.request_vod_files(
-                    channel=channel, start=d_start, end=d_end, stream=search_stream,
-                )
-                if vod_files:
-                    all_vod_files.extend(vod_files)
-            except ReolinkError as e:
-                if i == 0:
-                    print(f"  Hinweis: {e}")
-            # Fortschritt anzeigen
-            if (i + 1) % 30 == 0 or i == len(day_ranges) - 1:
-                print(f"  Suche... {i + 1}/{len(day_ranges)} Tage, {len(all_vod_files)} Aufnahme(n) bisher")
+        failed_before = len(problems)
+        all_vod_files = await query_days(host, channel, day_ranges, None, problems, cam_name, progress=True)
 
         # Falls nichts gefunden, anderen Stream-Typ versuchen
-        if not all_vod_files:
+        if not all_vod_files and not _shutdown and len(problems) - failed_before < len(day_ranges):
             alt_stream = "sub" if stream == "main" else "main"
             print(f"  Keine Aufnahmen im '{stream}'-Stream. Versuche '{alt_stream}'...")
-            search_stream = alt_stream
-            for d_start, d_end in day_ranges:
-                try:
-                    _statuses, vod_files = await host.request_vod_files(
-                        channel=channel, start=d_start, end=d_end, stream=search_stream,
-                    )
-                    if vod_files:
-                        all_vod_files.extend(vod_files)
-                except ReolinkError:
-                    pass
+            all_vod_files = await query_days(
+                host, channel, day_ranges, alt_stream, problems, cam_name, progress=False,
+            )
 
+        if _shutdown:
+            print("  Abbruch durch Benutzer, Liste unvollständig.")
         if not all_vod_files:
             print("  Keine Aufnahmen gefunden.")
             return
@@ -191,11 +236,12 @@ async def list_camera(
               f"{total_duration.total_seconds() / 60:.1f} Min, "
               f"{total_size / (1024 * 1024):.1f} MB")
 
-    except ReolinkError as e:
-        print(f"  Fehler bei Kamera {cam_config['name']}: {e}")
+    except CAMERA_ERRORS as e:
+        print(f"  Fehler bei Kamera {cam_config['name']}: {error_text(e)}")
+        problems.append(f"{cam_config['name']}: {error_text(e)}")
     finally:
         if host:
-            await host.logout()
+            await logout(host)
 
 
 async def download_camera(
@@ -207,8 +253,12 @@ async def download_camera(
     output_dir: Path,
     stream: str,
     force: bool = False,
+    problems: list[str] | None = None,
 ) -> int:
-    """Aufnahmen einer Kamera herunterladen. Gibt Anzahl heruntergeladener Dateien zurück."""
+    """Aufnahmen einer Kamera herunterladen. Gibt Anzahl heruntergeladener Dateien zurück.
+
+    Nicht abfragbare Tage und fehlgeschlagene Dateien landen in problems."""
+    problems = problems if problems is not None else []
     host = None
     downloaded = 0
 
@@ -220,24 +270,10 @@ async def download_camera(
         print(f"Zeitraum: {start.strftime('%Y-%m-%d %H:%M')} bis {end.strftime('%Y-%m-%d %H:%M')}")
         print(f"{'='*60}")
 
-        # Tagesweise abfragen (API-Limit: ~200 Ergebnisse pro Abfrage)
-        all_vod_files = []
         day_ranges = _day_ranges(start, end)
-
-        for i, (d_start, d_end) in enumerate(day_ranges):
-            if _shutdown:
-                break
-            try:
-                _statuses, vod_files = await host.request_vod_files(
-                    channel=channel, start=d_start, end=d_end,
-                )
-                if vod_files:
-                    all_vod_files.extend(vod_files)
-            except ReolinkError as e:
-                if i == 0:
-                    print(f"  Hinweis: {e}")
-            if len(day_ranges) > 1 and ((i + 1) % 30 == 0 or i == len(day_ranges) - 1):
-                print(f"  Suche... {i + 1}/{len(day_ranges)} Tage, {len(all_vod_files)} Aufnahme(n) bisher")
+        all_vod_files = await query_days(
+            host, channel, day_ranges, None, problems, cam_name, progress=len(day_ranges) > 1,
+        )
 
         if not all_vod_files:
             print("  Keine Aufnahmen im angegebenen Zeitraum gefunden.")
@@ -248,24 +284,29 @@ async def download_camera(
         print(f"  {len(all_vod_files)} Aufnahme(n) gefunden ({total_size_mb:.1f} MB gesamt).")
 
         skipped = 0
+        recording = 0
         skipped_bytes = 0
         actual_dl_bytes = 0
         dl_start_time = None
 
-        for idx, vod_file in enumerate(all_vod_files):
+        target = camera_dir(output_dir, cam_name, host_ip, stream)
+        remove_old_parts(target)
+
+        for idx, (vod_file, filepath) in enumerate(clip_files(all_vod_files, target)):
             if _shutdown:
                 print("\n  Abbruch durch Benutzer.")
                 break
 
-            date_str = vod_file.start_time.strftime("%Y-%m-%d")
-            time_str = vod_file.start_time.strftime("%H-%M-%S")
-            cam_dir = output_dir / f"{cam_name}_{host_ip}" / date_str
+            cam_dir, filename = filepath.parent, filepath.name
             cam_dir.mkdir(parents=True, exist_ok=True)
 
-            filename = f"{date_str}_{time_str}.mp4"
-            filepath = cam_dir / filename
+            if still_recording(vod_file.end_time):
+                recording += 1
+                continue
 
-            if filepath.exists() and not force:
+            # Kleiner als auf der Kamera = Teilclip aus einem früheren Lauf -> neu laden
+            local_size = filepath.stat().st_size if filepath.exists() else None
+            if local_size is not None and local_size >= (vod_file.size or 0) and not force:
                 skipped += 1
                 skipped_bytes += vod_file.size if vod_file.size else 0
                 continue
@@ -317,8 +358,13 @@ async def download_camera(
                 downloaded += 1
                 actual_dl_bytes += vod_file.size if vod_file.size else 0
                 print(" OK")
-            except ReolinkError as e:
-                print(f" FEHLER: {e}")
+            except CAMERA_ERRORS as e:
+                print(f" FEHLER: {error_text(e)}")
+                problems.append(f"{cam_name}: {filename} nicht geladen")
+                if disk_full(e):
+                    print("  Datenträger voll, weitere Downloads dieser Kamera werden ausgelassen.")
+                    problems.append(f"{cam_name}: abgebrochen, Datenträger voll")
+                    break
             finally:
                 try:
                     if vod_download is not None:
@@ -329,24 +375,37 @@ async def download_camera(
 
         if skipped > 0:
             print(f"  {skipped} Datei(en) übersprungen (existieren bereits).")
+        if recording > 0:
+            print(f"  {recording} Aufnahme(n) ausgelassen (werden noch aufgenommen), bitte später erneut starten.")
 
-    except ReolinkError as e:
-        print(f"  Fehler bei Kamera {cam_config['name']}: {e}")
+    except CAMERA_ERRORS as e:
+        print(f"  Fehler bei Kamera {cam_config['name']}: {error_text(e)}")
+        problems.append(f"{cam_config['name']}: {error_text(e)}")
     finally:
         if host:
-            await host.logout()
+            await logout(host)
 
     return downloaded
 
 
-async def main_async(args: argparse.Namespace) -> None:
-    """Hauptlogik (async)."""
+def report_problems(problems: list[str]) -> int:
+    """Fehler am Ende gesammelt nennen. Rückgabecode: 1, wenn etwas fehlt."""
+    if not problems:
+        return 0
+    print(f"ACHTUNG: unvollständig, {len(problems)} Problem(e):")
+    for p in problems:
+        print(f"  - {p}")
+    return 1
+
+
+async def main_async(args: argparse.Namespace) -> int:
+    """Hauptlogik (async). Gibt den Rückgabecode zurück."""
     config = load_config()
     username = config.get("username", "admin")
 
     if args.setup_password:
         setup_password(username)
-        return
+        return 0
 
     username, password = get_credentials(username)
 
@@ -374,31 +433,48 @@ async def main_async(args: argparse.Namespace) -> None:
     stream = config.get("stream", "main")
 
     # Kameras filtern
-    cameras = config["cameras"]
+    cameras = [{"use_https": config.get("use_https"), **c} for c in config["cameras"]]
     if args.camera:
         cameras = [c for c in cameras if c["name"] == args.camera or c["host"] == args.camera]
         if not cameras:
             print(f"Fehler: Kamera '{args.camera}' nicht in config.json gefunden.")
             sys.exit(1)
 
+    problems: list[str] = []
     if args.list:
         for cam in cameras:
-            await list_camera(cam, username, password, start, end, stream)
-        return
+            if _shutdown:
+                break
+            await list_camera(cam, username, password, start, end, stream, problems)
+        return report_problems(problems)
 
     # Kameras parallel herunterladen
     async def dl_cam(cam):
         return await download_camera(
-            cam, username, password, start, end, output_dir, stream, args.force,
+            cam, username, password, start, end, output_dir, stream, args.force, problems,
         )
 
-    results = await asyncio.gather(*[dl_cam(cam) for cam in cameras])
-    total_downloaded = sum(results)
+    # Ein unerwarteter Fehler einer Kamera darf die anderen nicht abbrechen
+    results = await asyncio.gather(*[dl_cam(cam) for cam in cameras], return_exceptions=True)
+    for cam, result in zip(cameras, results):
+        if isinstance(result, BaseException):
+            problems.append(f"{cam['name']}: abgebrochen, {error_text(result)}")
+    total_downloaded = sum(r for r in results if isinstance(r, int))
 
     if _shutdown:
         print(f"\nAbgebrochen. {total_downloaded} Datei(en) heruntergeladen nach: {output_dir}")
     else:
-        print(f"\nFertig! {total_downloaded} Datei(en) heruntergeladen nach: {output_dir}")
+        print(f"\n{'Beendet:' if problems else 'Fertig!'} {total_downloaded} Datei(en) heruntergeladen nach: {output_dir}")
+    return report_problems(problems)
+
+
+def handle_sigint(_sig, _frame) -> None:
+    """Erstes Ctrl+C: geordnet beenden. Zweites: sofort."""
+    global _shutdown
+    if _shutdown:
+        sys.exit(1)
+    _shutdown = True
+    print("\n\nCtrl+C erkannt - beende nach aktuellem Download (nochmal Ctrl+C = sofort)...", flush=True)
 
 
 def main() -> None:
@@ -456,13 +532,8 @@ Beispiele:
     if args.start and not args.end or args.end and not args.start:
         parser.error("--from und --to müssen zusammen angegeben werden.")
 
-    def handle_sigint(_sig, _frame):
-        global _shutdown
-        _shutdown = True
-        print("\n\nCtrl+C erkannt - beende nach aktuellem Download...")
-
     signal.signal(signal.SIGINT, handle_sigint)
-    asyncio.run(main_async(args))
+    sys.exit(asyncio.run(main_async(args)))
 
 
 if __name__ == "__main__":

@@ -32,13 +32,17 @@ function writeHash(push) {
 }
 
 // ---------- Filter ----------
-const normPlate = (s) => String(s).toUpperCase().replace(/[^A-Z0-9]/g, "");
+const normPlate = (s) => String(s).normalize("NFC").toUpperCase().replace(/[ÄÖÜ]/g, (c) => ({ "Ä": "A", "Ö": "O", "Ü": "U" }[c]))
+  .replace(/[^A-Z0-9]/g, "");
 
 function trackOk(t) {
   if (S.rv === "fp") return t.kind === "fp" || t.kind === "other" || !!t.weak;
+  if (S.rv === "done") {      // alles von Hand Bearbeitete, auch Fehlalarme, Tiere und Stehendes
+    if (t.review?.by !== "manual") return false;
+    return { person: S.p, bike: S.b, vehicle: S.v }[t.kind] !== "0";
+  }
   if (t.weak && !t.plate) return false;    // unsicher (schwach oder Prüfstufe nicht bestätigt)
   if (S.rv === "open" && t.review) return false;
-  if (S.rv === "done" && t.review?.by !== "manual") return false;
   if (t.kind === "person") return S.p === "1";
   // abgestellte Räder stehen dauernd im Bild -> wie Fahrzeuge nur bewegte zeigen
   if (t.kind === "bike") return S.b === "1" && (S.near !== "1" || t.moving);
@@ -51,7 +55,7 @@ function queryOk(t) {
   if (!t.plate) return false;
   const qn = normPlate(S.q), ql = S.q.toLowerCase();
   const m = t.plate.match;
-  return (qn && (t.plate.text.includes(qn) || (m && normPlate(m.plate).includes(qn))))
+  return (qn && (normPlate(t.plate.text).includes(qn) || (m && normPlate(m.plate).includes(qn))))
       || (m && m.label.toLowerCase().includes(ql));
 }
 
@@ -179,6 +183,7 @@ function strip(views, n, binOf, max, o) {
     if (S.p === "1") rows.push(row(b.p, "p", "mit Personen"));
     if (S.b === "1" && b.r.some(Boolean)) rows.push(row(b.r, "r", "mit Fahr-/Motorrädern"));
     if (S.v === "1") rows.push(row(b.v, "v", "mit Fahrzeugen"));
+    if (b.x.some(Boolean)) rows.push(row(b.x, "x", "mit Fehlalarmen/Sonstigem"));
   }
   const axis = `<div class="strip-axis" style="--n:${n}">${[...Array(n).keys()].map((i) => `<span${o.show(i) ? ' class="on"' : ""}>${o.label(i)}</span>`).join("")}</div>`;
   return `<div class="strip-rows">${rows.join("")}${axis}</div>`;
@@ -188,10 +193,12 @@ const hourStrip = (d) => ({ label: (h) => h, show: (h) => h % 6 === 0, title: (h
 
 function countsHtml(vs) {
   if (S.rv === "fp") return `<span class="cnt other" title="Ereignisse mit Fehlalarmen/Sonstigem">${ICON.fp} ${nf(vs.length)}</span>`;
+  const nx = vs.filter((x) => x.nx).length;
   const np = vs.filter((x) => x.np).length, nb = vs.filter((x) => x.nb).length, nv = vs.filter((x) => x.nv).length;
   return (S.p === "1" ? `<span class="cnt person" title="Ereignisse mit Personen">${ICON.person} ${nf(np)}</span>` : "")
     + (S.b === "1" && nb ? `<span class="cnt bike" title="Ereignisse mit Fahr-/Motorrädern">${ICON.bike} ${nf(nb)}</span>` : "")
-    + (S.v === "1" ? `<span class="cnt vehicle" title="Ereignisse mit Fahrzeugen">${ICON.vehicle} ${nf(nv)}</span>` : "");
+    + (S.v === "1" ? `<span class="cnt vehicle" title="Ereignisse mit Fahrzeugen">${ICON.vehicle} ${nf(nv)}</span>` : "")
+    + (nx ? `<span class="cnt other" title="Ereignisse mit Fehlalarmen/Sonstigem">${ICON.fp} ${nf(nx)}</span>` : "");
 }
 
 function hitsHtml(vs) {
@@ -271,7 +278,7 @@ function fmtDur(s) {
 
 const STATE = {
   "läuft": ["s-run", "läuft"], plan: ["s-run", "listet"], fertig: ["s-done", "✓ fertig"],
-  steht: ["s-warn", "⚠ steht"], abgebrochen: ["", "■ abgebrochen"], fehler: ["s-crit", "✕ Fehler"],
+  unvollständig: ["s-warn", "⚠ fertig mit Fehlern"], steht: ["s-warn", "⚠ steht"], abgebrochen: ["", "■ abgebrochen"], fehler: ["s-crit", "✕ Fehler"],
 };
 
 /** Sub-Stream-Jobs der gewählten Kamera(s): Grundlage für den Fortschritt je Tag. */
@@ -279,17 +286,25 @@ function subJobs() {
   return (STATUS?.jobs || []).filter((j) => j.stream === "sub" && (S.cam === "all" || j.camera === S.cam));
 }
 
+/** Was beim Laden fehlt (Zähler aus der Statusdatei), sonst "". */
+function missingText(c) {
+  return [c.failed ? `${nf(c.failed)} Clip(s) nicht geladen` : "",
+    c.list_failed ? `Liste unvollständig (${nf(c.list_failed)} Tag(e))` : "",
+    c.recording ? `${nf(c.recording)} noch in Aufnahme` : ""].filter(Boolean).join(", ");
+}
+
 /** Fortschritt für einen Zeitraum: Präfix "JJJJ", "JJJJ-MM" oder "JJJJ-MM-TT". */
 function dayProgress(prefix) {
-  let clips = 0, done = 0, det = 0, known = false;
+  let clips = 0, done = 0, det = 0, failed = 0, recording = 0, lists = 0, known = false;
   for (const j of subJobs()) {
     for (const [date, d] of Object.entries(j.days)) {
       if (!date.startsWith(prefix)) continue;
       known = true;
       clips += d.clips; done += d.done; det += d.detected || 0;
+      failed += d.failed || 0; recording += d.recording || 0; lists += d.list_failed || 0;
     }
   }
-  return known ? { clips, done, det } : null;
+  return known ? { clips, done, det, missing: missingText({ failed, recording, list_failed: lists }) } : null;
 }
 
 /** Tage aus den Download-Jobs (auch ohne Ereignisse), damit der Zeitverlauf lückenlos ist. */
@@ -305,14 +320,15 @@ function jobDays() {
 function dayProgressHtml(date) {
   const p = dayProgress(date);
   if (!p) return "";
-  if (!p.clips) return `<div class="day-prog complete">keine Aufnahmen auf der Kamera</div>`;
+  const warn = p.missing ? `<div class="day-prog complete warn">⚠ ${esc(p.missing)}</div>` : "";
+  if (!p.clips) return warn || `<div class="day-prog complete">keine Aufnahmen auf der Kamera</div>`;
   if (p.done === p.clips && p.det === p.done) {
-    return `<div class="day-prog complete">✓ ${nf(p.clips)} Clips geladen und ausgewertet</div>`;
+    return `<div class="day-prog complete">✓ ${nf(p.clips)} Clips geladen und ausgewertet</div>` + warn;
   }
   return `<div class="day-prog" title="${nf(p.done)} von ${nf(p.clips)} Clips geladen, ${nf(p.det)} ausgewertet">
     <span>geladen ${nf(pct(p.done, p.clips))} %</span><div class="pbar dl"><i style="width:${pct(p.done, p.clips)}%"></i></div>
     <span>erkannt ${nf(pct(p.det, p.clips))} %</span><div class="pbar det"><i style="width:${pct(p.det, p.clips)}%"></i></div>
-  </div>`;
+  </div>` + warn;
 }
 
 function progressPanel() {
@@ -320,7 +336,8 @@ function progressPanel() {
   if (!jobs.length) return "";
   return `<section class="progress" aria-label="Download-Fortschritt">${jobs.map((j) => {
     const t = j.totals;
-    const [cls, label] = STATE[j.state] || ["", j.state];
+    const missing = missingText(t);
+    const [cls, label] = STATE[j.state === "fertig" && (t.failed || t.list_failed) ? "unvollständig" : j.state] || ["", j.state];
     const detName = j.stream === "sub" ? "erkannt" : "Kennzeichen gelesen";
     const detector = STATUS.detectors?.[j.stream === "sub" ? j.camera : ""];
     const cur = j.current;
@@ -328,7 +345,8 @@ function progressPanel() {
     if (j.state === "läuft" && j.rate_bps) foot.push(`${nf(j.rate_bps / 1e6, 1)} MB/s`);
     if (j.eta_s) foot.push(`noch ca. ${fmtDur(j.eta_s)}`);
     if (cur) foot.push(`<span class="file">${esc(cur.file)}</span> ${nf(pct(cur.received, cur.size))} %`);
-    if (j.message) foot.push(esc(j.message));
+    if (missing) foot.push("⚠ " + missing);
+    if (j.message && !(missing && j.state === "fertig")) foot.push(esc(j.message));
     if (j.state !== "läuft" && j.state !== "plan") foot.push(`Stand vor ${fmtDur(j.age)}`);
     if (detector) foot.push(detector.age < 120 ? `Erkennung aktiv` : `Erkennung ruht seit ${fmtDur(detector.age)}`);
     return `<article class="pcard">
@@ -526,11 +544,27 @@ function renderDetail(views) {
   if (vid) {
     vid.addEventListener("error", () => { vid.hidden = true; $("#novideo").hidden = false; });
   }
-  renderDetailTracks(e);
+  renderDetailTracks(e, true);
 }
 
 // ---------- Detail: Tracks, Kennzeichen, Nachklassifikation ----------
 let selKey = "";
+let saving = 0;          // laufende und wartende Speicherungen
+let saveCount = 0;       // abgeschlossene Speicherungen (load() erkennt daran veraltete Antworten)
+let pointerInDyn = false;
+let dynPending = false;
+
+/** #dyn nicht ersetzen, solange jemand darin tippt, eine Taste gedrückt hält oder gespeichert wird:
+ *  sonst gehen halbe Eingaben, der Fokus oder der Klick verloren. */
+function dynBusy() {
+  return pointerInDyn || saving > 0 || !!document.activeElement?.matches?.("#dyn input, #dyn select, #dyn textarea");
+}
+
+function flushDyn() {
+  if (!dynPending || dynBusy()) return;
+  const e = BY_ID.get(S.ev);
+  if (e && renderedEv === e.id) renderDetailTracks(e);
+}
 
 function reviewText(t) {
   const r = t.review;
@@ -563,9 +597,11 @@ function sameSpot(cam, t) {
   return out;
 }
 
-function renderDetailTracks(e) {
+function renderDetailTracks(e, force = false) {
   const dyn = $("#dyn");
   if (!dyn) return;
+  if (!force && dynBusy()) { dynPending = true; return; }
+  dynPending = false;
   const v = view(e) || { tracks: [] };
   const ok = new Set(v.tracks.map((t) => t.key));
   if (!e.tracks.some((t) => t.key === selKey)) selKey = e.tracks[0]?.key || "";
@@ -599,7 +635,7 @@ function renderDetailTracks(e) {
     const img = $("#bigcrop");
     if (img && (t.plate_crop || t.crop)) img.src = t.plate_crop || t.crop;
     if (vid && !vid.hidden) { vid.currentTime = Math.max(0, t.best_t - 1); vid.play().catch(() => {}); }
-    renderDetailTracks(e);
+    renderDetailTracks(BY_ID.get(e.id) || e);
   }));
   bindReview(e, sel);
 }
@@ -608,7 +644,8 @@ function reviewForm(e, t) {
   const r = t.review?.by === "manual" ? t.review : null;
   const isVeh = t.kind === "vehicle" || ["car", "truck", "bus", "motorcycle"].includes(t.orig_cls);
   const spot = t.kind !== "fp" ? sameSpot(e.camera, t) : [];
-  const wl = DATA.watchlist || [];
+  const wl = [...(DATA.watchlist || [])];
+  if (r?.vehicle && !wl.some((w) => w.plate === r.vehicle)) wl.push({ plate: r.vehicle, label: "nicht mehr in der Watchlist" });
   const ruleId = t.review?.rule;
   const btns = REVIEW.map(([c, k]) => `<button type="button" data-cls="${c}" aria-pressed="${t.cls === c}"
       title="${esc(CLS[c])}${k ? " (Taste " + k.toUpperCase() + ")" : ""}">${esc(CLS[c])}</button>`).join("");
@@ -643,31 +680,44 @@ async function postJson(url, body, method = "POST") {
 /** Geänderte Ereignisse vom Server übernehmen, ohne alles neu zu laden. */
 function mergeEvents(res) {
   const upd = new Map(res.events.map((e) => [e.id, e]));
-  DATA.events = DATA.events.map((e) => upd.get(e.id) || e);
+  const removed = new Set(res.removed || []);
+  DATA.events = DATA.events.filter((e) => !removed.has(e.id)).map((e) => upd.get(e.id) || e);
   DATA.rules = res.rules;
   for (const e of res.events) BY_ID.set(e.id, e);
+  for (const id of removed) BY_ID.delete(id);
   const views = filtered();
   renderMain(views);
   renderDetail(views);
 }
 
-async function saveReview(t, patch) {
-  const r = t.review?.by === "manual" ? t.review : {};
-  const body = { key: t.key, cls: r.cls || null, vehicle: r.vehicle || null, plate: r.plate || null, note: r.note || null, ...patch };
-  const msg = $("#rv-msg");
-  if (msg) msg.textContent = "speichert …";
-  try {
-    mergeEvents(await postJson("/api/label", body));
-    const m = $("#rv-msg"); if (m) m.textContent = "gespeichert";
-  } catch (err) {
-    const m = $("#rv-msg"); if (m) m.textContent = "Fehler beim Speichern: " + err.message;
-  }
+let saveQueue = Promise.resolve();
+
+/** Speicherungen nacheinander ausführen, damit eine spätere nie eine frühere überholt. */
+function reviewAction(fn, done = "") {
+  saving++;
+  const evId = S.ev;
+  const say = (text) => { const m = $("#rv-msg"); if (m && S.ev === evId) m.textContent = text; };
+  say("speichert …");
+  saveQueue = saveQueue.then(async () => {
+    let res = null, text = done;
+    try { res = await fn(); } catch (err) { text = "Fehler beim Speichern: " + err.message; }
+    saving--;
+    saveCount++;
+    if (res) mergeEvents(res);
+    flushDyn();
+    say(text);
+  });
+  return saveQueue;
 }
 
-async function reviewAction(fn) {
-  try { mergeEvents(await fn()); } catch (err) {
-    const m = $("#rv-msg"); if (m) m.textContent = "Fehler: " + err.message;
-  }
+/** Nur die geänderten Felder schicken, die übrigen behält der Server. patch darf eine Funktion sein:
+ *  sie bekommt den Track in dem Stand, den er nach den vorherigen Speicherungen hat. */
+function saveReview(t, patch) {
+  const evId = S.ev;
+  return reviewAction(() => {
+    const cur = BY_ID.get(evId)?.tracks.find((x) => x.key === t.key) || t;
+    return postJson("/api/label", { key: t.key, ...(typeof patch === "function" ? patch(cur) : patch) });
+  }, "gespeichert");
 }
 
 function bindReview(e, t) {
@@ -676,10 +726,15 @@ function bindReview(e, t) {
     const b = ev.target.closest("button[data-cls]");
     if (b) saveReview(t, { cls: b.dataset.cls });
   });
-  $("#rv-ok")?.addEventListener("click", () => saveReview(t, { cls: t.cls === "fp" && t.review?.by === "rule" ? t.orig_cls : t.cls }));
+  $("#rv-ok")?.addEventListener("click", () => saveReview(t, (x) => (
+    { cls: x.cls === "fp" && x.review?.by === "rule" ? x.orig_cls : x.cls })));
   $("#rv-reset")?.addEventListener("click", () => reviewAction(() => postJson("/api/label", { key: t.key, reset: true })));
-  $("#rv-veh")?.addEventListener("change", (ev) => saveReview(t, { vehicle: ev.target.value || null }));
+  $("#rv-veh")?.addEventListener("change", (ev) => {
+    saveReview(t, { vehicle: ev.target.value || null });
+    ev.target.blur();        // Auswahl fertig: Ansicht darf neu gezeichnet werden
+  });
   $("#rv-plate")?.addEventListener("change", (ev) => saveReview(t, { plate: ev.target.value.trim() || null }));
+  $("#rv-plate")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.target.blur(); });
   $("#rv-rule")?.addEventListener("click", () => reviewAction(() => postJson("/api/rule", { key: t.key })));
   $("#rv-unrule")?.addEventListener("click", (ev) =>
     reviewAction(() => postJson(`/api/rule/${ev.target.dataset.rule}`, null, "DELETE")));
@@ -777,6 +832,15 @@ function bindUI() {
     }
   });
 
+  // Zurückgestelltes Neuzeichnen von #dyn nachholen, sobald nichts mehr darin passiert
+  let release;
+  document.addEventListener("pointerdown", (ev) => { clearTimeout(release); pointerInDyn = !!ev.target.closest?.("#dyn"); });
+  for (const type of ["pointerup", "pointercancel"]) {
+    document.addEventListener(type, () => { release = setTimeout(() => { pointerInDyn = false; flushDyn(); }, 100); });
+  }
+  document.addEventListener("click", () => { pointerInDyn = false; }, true);   // Klick ist angekommen
+  document.addEventListener("focusout", () => setTimeout(flushDyn, 0));
+
   window.addEventListener("hashchange", () => { readHash(); render(); });
 }
 
@@ -788,11 +852,17 @@ function scrollToActive() {
 async function load() {
   $("#status").textContent = "lädt …";
   try {
+    const count = saveCount;
     const r = await fetch("/api/events", { cache: "no-store" });
     if (!r.ok) throw new Error(r.status);
-    DATA = await r.json();
+    const data = await r.json();
+    if (count !== saveCount) return load();   // inzwischen gespeichert: Antwort kann veraltet sein
+    DATA = data;
     BY_ID = new Map(DATA.events.map((e) => [e.id, e]));
     buildCamSeg();
+    const warn = $("#warnings");
+    warn.textContent = (DATA.warnings || []).join(" · ");
+    warn.hidden = !warn.textContent;
     $("#status").textContent = `Stand ${DATA.generated.slice(11)} · ${DATA.events.length} Clips`;
   } catch (err) {
     $("#status").textContent = "Fehler beim Laden";
