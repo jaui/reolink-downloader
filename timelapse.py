@@ -178,6 +178,7 @@ def build_timelapse(frame_dir: Path, output_path: Path, fps: int, width: int | N
     if width and height:
         vf_parts.append(f"scale={width}:{height}")
 
+    part = output_path.with_suffix(".tmp.mp4")
     cmd = [
         FFMPEG, "-y",
         "-framerate", str(fps),
@@ -189,9 +190,14 @@ def build_timelapse(frame_dir: Path, output_path: Path, fps: int, width: int | N
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
         "-crf", "18",
-        str(output_path),
+        str(part),
     ]
-    subprocess.run(cmd, check=True)
+    # An existing timelapse is only replaced by a complete new one
+    try:
+        subprocess.run(cmd, check=True)
+        part.replace(output_path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def over_midnight() -> bool:

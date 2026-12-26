@@ -92,6 +92,45 @@ def test_running_recording_is_left_out(downloader, camera, tmp_path, capsys):
     assert "werden noch aufgenommen" in capsys.readouterr().out
 
 
+def test_short_download_is_a_problem(downloader, camera, tmp_path, monkeypatch, capsys):
+    """Runde 2, Befund 3"""
+    camera.vods = {"h1": [Vod(DAY, b"x" * 100, size=900)]}
+    for loads in (2, 4):
+        assert run_main(downloader, monkeypatch, tmp_path, [cam("c1", "h1")], "-d", "2026-12-01") == 1
+        out = capsys.readouterr().out
+        assert "2026-12-01_00-00-00.mp4 unvollständig geladen" in out and "Fertig!" not in out
+        assert sum(1 for x in camera.log if x[0] == "download") == loads
+    assert [p.stat().st_size for p in tmp_path.glob("c1_h1/*/*")] == [100]
+
+
+def test_force_never_replaces_a_complete_clip_by_a_part(downloader, camera, tmp_path):
+    c = cam("c1", "h1")
+    camera.vods = {"h1": [Vod(DAY, b"x" * 900)]}
+    asyncio.run(download(downloader, c, tmp_path))
+    camera.vods = {"h1": [Vod(DAY, b"x" * 100, size=900)]}
+    asyncio.run(download(downloader, c, tmp_path, force=True))
+    assert [p.stat().st_size for p in tmp_path.glob("c1_h1/*/*")] == [900]
+
+
+def test_clip_before_midnight_is_not_lost(downloader, camera, tmp_path, monkeypatch, capsys, clock):
+    """Runde 2, Befund 4: täglicher Lauf um 00:00:30, der nächste fragt den Vortag nicht mehr ab."""
+    clock(downloader, datetime(2026, 12, 2, 0, 0, 30))
+    camera.vods = {"h1": [Vod(datetime(2026, 12, 1, 23, 58, 50), seconds=40)]}
+    assert run_main(downloader, monkeypatch, tmp_path, [cam("c1", "h1")]) == 0
+    assert [p.name for p in tmp_path.glob("**/*.mp4")] == ["2026-12-01_23-58-50.mp4"]
+    assert "Fertig!" in capsys.readouterr().out
+
+
+def test_clip_still_recording_is_a_problem(downloader, camera, tmp_path, monkeypatch, capsys, clock):
+    now = clock(downloader, datetime(2026, 12, 2, 0, 0, 30))
+    v = Vod(datetime(2026, 12, 1, 23, 58, 50), seconds=40)
+    camera.vods = {"h1": [v]}
+    camera.on_query = lambda: setattr(v, "end_time", now())
+    assert run_main(downloader, monkeypatch, tmp_path, [cam("c1", "h1")]) == 1
+    assert "2026-12-01_23-58-50.mp4 wird noch aufgenommen" in capsys.readouterr().out.split("ACHTUNG")[1]
+    assert (now() - datetime(2026, 12, 2)).total_seconds() < 300
+
+
 def test_failed_login_step_logs_out(downloader, camera, tmp_path):
     camera.fail_host_data = True
     asyncio.run(download(downloader, cam("c1", "h1"), tmp_path))
@@ -188,3 +227,52 @@ def test_old_parts_are_removed(downloader, camera, tmp_path):
     camera.vods = {"h1": [Vod(DAY)]}
     asyncio.run(download(downloader, cam("c1", "h1"), tmp_path))
     assert sorted(p.name for p in folder.iterdir()) == ["2026-11-01_11-00-00.mp4.ab12_xyz.part", "eigene.part"]
+
+
+def test_unexpected_error_while_listing(downloader, camera, tmp_path, monkeypatch, capsys):
+    """Runde 2, wie Befund 19: ein unerwarteter Fehler bricht das Auflisten nicht mit einem Traceback ab."""
+    camera.vods = {"h2": [Vod(DAY)]}
+    real = downloader.Host
+
+    def host(address, *a, **k):
+        if address == "h1":
+            raise ValueError("http://h1/?token=GEHEIM")
+        return real(address, *a, **k)
+    downloader.Host = host
+    assert run_main(downloader, monkeypatch, tmp_path, [cam("c1", "h1"), cam("c2", "h2")], "-l", "-d", "2026-12-01") == 1
+    out = capsys.readouterr().out
+    assert "GEHEIM" not in out and "c1: " in out and "Rec_20261201" in out
+
+
+@pytest.mark.parametrize("argv", [[], ["-l"]])
+def test_abort_is_no_success(downloader, camera, tmp_path, monkeypatch, argv):
+    """Runde 2, Befund 34"""
+    camera.vods = {"h1": [Vod(DAY), Vod(DAY.replace(hour=1))]}
+    camera.on_query = lambda: setattr(downloader, "_shutdown", True)
+    assert run_main(downloader, monkeypatch, tmp_path, [cam("c1", "h1")], "-d", "2026-12-01", *argv) == 1
+
+
+def test_channels_of_one_device_one_after_the_other(downloader, camera, tmp_path, monkeypatch):
+    """Runde 2, Befund 35: verschiedene Geräte weiter gleichzeitig."""
+    camera.vods = {h: [Vod(DAY.replace(hour=i), [b"x"] * 5) for i in range(3)] for h in ("nvr", "NVR", "h2")}
+    active, most = {}, {}
+    real = downloader.download_camera
+
+    async def spy(c, *a):
+        for key in (c["host"].lower(), "alle"):
+            active[key] = active.get(key, 0) + 1
+            most[key] = max(most.get(key, 0), active[key])
+        if c["name"] == "k2":
+            raise ValueError("kaputt")          # hält die übrigen Kanäle nicht auf
+        try:
+            return await real(c, *a)
+        finally:
+            for key in (c["host"].lower(), "alle"):
+                active[key] -= 1
+    monkeypatch.setattr(downloader, "download_camera", spy)
+    cams = [cam("k1", "nvr"), cam("c", "h2"), cam("k3", "NVR", channel=1)]
+    assert run_main(downloader, monkeypatch, tmp_path, cams, "-d", "2026-12-01") == 0
+    assert most == {"nvr": 1, "h2": 1, "alle": 2} and len(list(tmp_path.glob("*/*/*.mp4"))) == 9
+    active.clear()
+    assert run_main(downloader, monkeypatch, tmp_path, [cam("k2", "nvr"), *cams], "-d", "2026-12-01", "--force") == 1
+    assert sum(x[0] == "download" for x in camera.log if isinstance(x, tuple)) == 18

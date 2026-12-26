@@ -15,6 +15,8 @@ from pathlib import Path
 import keyring
 from reolink_aio.api import Host
 
+from clip_common import error_text, read_config
+
 CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
 KEYRING_SERVICE = "reolink-downloader"
 COMMANDS = ["GetIsp", "GetIrLights", "GetImage", "GetWhiteLed", "GetEnc", "GetDevInfo"]
@@ -33,17 +35,21 @@ async def dump(cam: dict, username: str, config_https: bool | None = None) -> No
                                       expected_response_type="json")
                 print(f"===== {cmd}\n{json.dumps(res, indent=1, ensure_ascii=False)}")
             except Exception as e:
-                print(f"===== {cmd}: {type(e).__name__}: {e}")
+                print(f"===== {cmd}: {error_text(e)}")
+    except Exception as e:
+        sys.exit(f"Fehler: {error_text(e)}")
     finally:
-        await host.logout()
+        try:
+            await host.logout()
+        except Exception:
+            pass
 
 
 def main():
     p = argparse.ArgumentParser(description="Kameraeinstellungen auslesen (nur lesend)")
     p.add_argument("--camera", required=True, help="Kameraname aus config.json")
     args = p.parse_args()
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        config = json.load(f)
+    config = read_config(CONFIG_FILE)
     cam = next((c for c in config.get("cameras", []) if c["name"] == args.camera), None)
     if cam is None:
         sys.exit(f"Fehler: Kamera '{args.camera}' nicht in config.json")

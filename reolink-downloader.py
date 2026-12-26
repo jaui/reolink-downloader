@@ -7,13 +7,10 @@ Passwörter werden sicher im Windows Credential Manager gespeichert.
 
 import argparse
 import asyncio
-import json
-import locale
 import signal
 import sys
 import time
-import os
-import tempfile
+import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,12 +19,13 @@ import keyring
 from reolink_aio.api import Host
 from reolink_aio.exceptions import ReolinkError
 
-from clip_common import (LIST_RETRIES, clip_files, disk_full, error_text, list_vods, remove_old_parts,
-                         still_recording, unique_vods)
+from clip_common import (LIST_RETRIES, ClipIncomplete, clip_files, disk_full, download_clip, error_text, late_clips_last,
+                         list_vods, read_config, remove_old_parts, still_recording, unique_vods)
 
 KEYRING_SERVICE = "reolink-downloader"
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_PATH = SCRIPT_DIR / "config.json"
+RETRIES = 3                 # Versuche je Clip
 
 # Fehler, die nur die betroffene Datei, den Tag oder die Kamera ausfallen lassen
 CAMERA_ERRORS = (ReolinkError, aiohttp.ClientError, asyncio.TimeoutError, OSError)
@@ -38,14 +36,7 @@ _shutdown = False
 
 def load_config() -> dict:
     """Konfiguration aus config.json laden."""
-    if not CONFIG_PATH.exists():
-        print(f"Fehler: {CONFIG_PATH} nicht gefunden.")
-        sys.exit(1)
-    try:
-        text = CONFIG_PATH.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        text = CONFIG_PATH.read_text(encoding=locale.getpreferredencoding(False))      # ältere Datei in der Windows-Zeichensatztabelle
-    return json.loads(text)
+    return read_config(CONFIG_PATH)
 
 
 def get_credentials(username: str) -> tuple[str, str]:
@@ -292,7 +283,13 @@ async def download_camera(
         target = camera_dir(output_dir, cam_name, host_ip, stream)
         remove_old_parts(target)
 
-        for idx, (vod_file, filepath) in enumerate(clip_files(all_vod_files, target)):
+        async def list_again(day) -> list[tuple]:
+            ranges = [r for r in day_ranges if r[0].date() == day]
+            return clip_files(await query_days(host, channel, ranges, None, problems, cam_name, progress=False), target)
+
+        idx = 0
+        async for vod_file, filepath in late_clips_last(clip_files(all_vod_files, target), list_again, lambda: _shutdown):
+            idx += 1
             if _shutdown:
                 print("\n  Abbruch durch Benutzer.")
                 break
@@ -302,11 +299,12 @@ async def download_camera(
 
             if still_recording(vod_file.end_time):
                 recording += 1
+                problems.append(f"{cam_name}: {filename} wird noch aufgenommen, nicht geladen")
                 continue
 
             # Kleiner als auf der Kamera = Teilclip aus einem früheren Lauf -> neu laden
             local_size = filepath.stat().st_size if filepath.exists() else None
-            if local_size is not None and local_size >= (vod_file.size or 0) and not force:
+            if local_size and local_size >= (vod_file.size or 0) and not force:
                 skipped += 1
                 skipped_bytes += vod_file.size if vod_file.size else 0
                 continue
@@ -335,43 +333,28 @@ async def download_camera(
                 eta_info = ""
 
             print(
-                f"  [{idx + 1}/{len(all_vod_files)} {progress_pct:.0f}%]{eta_info} "
+                f"  [{idx}/{len(all_vod_files)} {progress_pct:.0f}%]{eta_info} "
                 f"{filename} ({size_mb:.1f} MB)...",
                 end="",
                 flush=True,
             )
 
+            # Zufälliger Name: zwei Läufe dürfen sich nicht in dieselbe Zwischendatei schreiben
+            temp_path = filepath.with_name(f"{filename}.{secrets.token_hex(4)}.part")
             try:
-                temp_path = None
-                vod_download = None
-                vod_download = await host.download_vod(filename=vod_file.file_name)
-
-                with tempfile.NamedTemporaryFile(mode="wb", dir=cam_dir, prefix=filename + ".", suffix=".part", delete=False) as f:
-                    temp_path = Path(f.name)
-                    while True:
-                        chunk = await vod_download.stream.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-
-                os.replace(temp_path, filepath)
+                await download_clip(host, vod_file, filepath, temp_path, RETRIES, lambda: _shutdown,
+                                    on_retry=lambda e: print(f" Wiederholung ({error_text(e)})...", end="", flush=True))
                 downloaded += 1
                 actual_dl_bytes += vod_file.size if vod_file.size else 0
                 print(" OK")
             except CAMERA_ERRORS as e:
                 print(f" FEHLER: {error_text(e)}")
-                problems.append(f"{cam_name}: {filename} nicht geladen")
+                problems.append(f"{cam_name}: {filename} "
+                                + ("unvollständig geladen" if isinstance(e, ClipIncomplete) else "nicht geladen"))
                 if disk_full(e):
                     print("  Datenträger voll, weitere Downloads dieser Kamera werden ausgelassen.")
                     problems.append(f"{cam_name}: abgebrochen, Datenträger voll")
                     break
-            finally:
-                try:
-                    if vod_download is not None:
-                        vod_download.close()
-                finally:
-                    if temp_path is not None:
-                        temp_path.unlink(missing_ok=True)
 
         if skipped > 0:
             print(f"  {skipped} Datei(en) übersprungen (existieren bereits).")
@@ -445,27 +428,35 @@ async def main_async(args: argparse.Namespace) -> int:
         for cam in cameras:
             if _shutdown:
                 break
-            await list_camera(cam, username, password, start, end, stream, problems)
-        return report_problems(problems)
+            try:
+                await list_camera(cam, username, password, start, end, stream, problems)
+            except Exception as e:
+                problems.append(f"{cam['name']}: abgebrochen, {error_text(e)}")
+        return max(report_problems(problems), int(_shutdown))
 
-    # Kameras parallel herunterladen
-    async def dl_cam(cam):
-        return await download_camera(
-            cam, username, password, start, end, output_dir, stream, args.force, problems,
-        )
+    # Geräte parallel; Kanäle desselben Geräts (NVR) nacheinander, es erlaubt evtl. nur einen Download gleichzeitig
+    devices: dict[str, list[dict]] = {}
+    for cam in cameras:
+        devices.setdefault(cam["host"].lower(), []).append(cam)
 
-    # Ein unerwarteter Fehler einer Kamera darf die anderen nicht abbrechen
-    results = await asyncio.gather(*[dl_cam(cam) for cam in cameras], return_exceptions=True)
-    for cam, result in zip(cameras, results):
-        if isinstance(result, BaseException):
-            problems.append(f"{cam['name']}: abgebrochen, {error_text(result)}")
-    total_downloaded = sum(r for r in results if isinstance(r, int))
+    async def dl_device(cams: list[dict]) -> int:
+        count = 0
+        for cam in cams:
+            if _shutdown:
+                break
+            try:
+                count += await download_camera(cam, username, password, start, end, output_dir, stream, args.force, problems)
+            except Exception as e:      # darf die anderen Kameras nicht abbrechen
+                problems.append(f"{cam['name']}: abgebrochen, {error_text(e)}")
+        return count
+
+    total_downloaded = sum(await asyncio.gather(*map(dl_device, devices.values())))
 
     if _shutdown:
         print(f"\nAbgebrochen. {total_downloaded} Datei(en) heruntergeladen nach: {output_dir}")
     else:
         print(f"\n{'Beendet:' if problems else 'Fertig!'} {total_downloaded} Datei(en) heruntergeladen nach: {output_dir}")
-    return report_problems(problems)
+    return max(report_problems(problems), int(_shutdown))
 
 
 def handle_sigint(_sig, _frame) -> None:

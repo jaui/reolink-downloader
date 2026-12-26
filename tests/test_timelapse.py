@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from conftest import SRC, load
+from timelapse import FFMPEG
 
 
 @pytest.fixture
@@ -81,3 +82,23 @@ def test_default_is_yesterday(tl, monkeypatch, tmp_path):
 def test_filename_of_a_second_clip(tl):
     assert tl.parse_video_start(Path("2026-10-25_02-15-00_2.mp4")) == datetime(2026, 10, 25, 2, 15)
     assert tl.parse_video_start(Path("2026-10-25_02-15-00 - Kopie.mp4")) is None
+
+
+@pytest.mark.skipif(not Path(FFMPEG).exists(), reason="ffmpeg fehlt")
+def test_failed_build_keeps_the_old_file(tl, tmp_path):
+    """Runde 2, Befund 31: ungerade Bildgröße, ffmpeg bricht ab."""
+    out = tmp_path / "timelapse_x.mp4"
+
+    def build(size):
+        for f in tmp_path.glob("*.jpg"):
+            f.unlink()
+        subprocess.run([tl.FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"testsrc=size={size}:rate=5:duration=1",
+                        str(tmp_path / "frame_%06d.jpg")], check=True)
+        tl.build_timelapse(tmp_path, out, 5, None, None)
+    build("320x240")
+    good = out.read_bytes()
+    with pytest.raises(subprocess.CalledProcessError):
+        build("321x241")
+    assert out.read_bytes() == good and [p.name for p in tmp_path.glob("*.mp4")] == [out.name]
+    build("160x120")
+    assert out.read_bytes() not in (b"", good) and [p.name for p in tmp_path.glob("*.mp4")] == [out.name]

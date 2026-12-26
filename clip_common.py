@@ -6,6 +6,7 @@ JSONL- und done-Dateien, Clips über ffmpeg dekodieren.
 import asyncio
 import errno
 import json
+import locale
 import os
 import re
 import subprocess
@@ -26,10 +27,31 @@ PART_AGE_S = 24 * 3600      # .part-Dateien ohne Änderung seit so langer Zeit s
 # <clip>.part (fetch_clips.py) und <clip>.mp4.<zufall>.part (reolink-downloader.py)
 PART_RE = re.compile(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(_\d+)?(\.mp4\.[a-z0-9_]{8})?\.part")
 MIN_FRAMES = 0.9            # weniger als dieser Anteil der erwarteten Bilder = Clip unvollständig
+LOCK_WAIT_S = 30            # so lange auf eine kurz gehaltene Sperre warten
+RETRY_WAIT_S = 5            # Pause vor der 2. Wiederholung eines Downloads: doppelt so lang usw.
 
 
 class ClipError(RuntimeError):
     """Clip lässt sich nicht (vollständig) dekodieren."""
+
+
+class ClipIncomplete(OSError):
+    """Die Kamera hat weniger Bytes geliefert, als sie für den Clip nennt."""
+
+
+def read_config(path: Path) -> dict:
+    """config.json lesen: UTF-8 mit oder ohne BOM, ältere Dateien auch in der Windows-Zeichensatztabelle."""
+    try:
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode(locale.getpreferredencoding(False))
+        return json.loads(text)
+    except FileNotFoundError:
+        sys.exit(f"Fehler: {path} nicht gefunden.")
+    except ValueError as e:
+        sys.exit(f"Fehler: {path} ist fehlerhaft: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +61,7 @@ class ClipError(RuntimeError):
 def error_text(e: BaseException) -> str:
     """Fehler für Ausgabe und Statusdatei; Zugangsdaten in Adressen werden ausgeblendet."""
     text = re.sub(r"(?i)\b(token|password|user)=[^&\s'\"]*", r"\1=***", str(e))
+    text = re.sub(r"""(?i)(["'](?:token|password|user(?:name)?)["']\s*:\s*)(["']).*?\2""", r"\1\2***\2", text)     # JSON
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
@@ -53,6 +76,85 @@ def still_recording(end: datetime) -> bool:
         return ahead > -RECORDING_S
     # Deutlich in der Zukunft: in der doppelten Stunde beim Zurückstellen der Uhr ist der Clip längst fertig
     return end.timestamp() > datetime.now(timezone.utc).timestamp() - RECORDING_S
+
+
+async def late_clips_last(todo: list[tuple], list_again, stop, tick=None):
+    """(Aufnahme, Zieldatei) der Reihe nach. Clips, die gerade erst enden, kommen nach einer Wartezeit (höchstens gut
+    RECORDING_S) zuletzt: der nächste Lauf fragt diesen Tag vielleicht nicht mehr ab. Ende und Größe können sich
+    bis dahin geändert haben, deshalb liefert list_again(datum) die Liste des Tages neu."""
+    late = []
+    for v, fp in todo:
+        if still_recording(v.end_time):
+            late.append((v, fp))
+        else:
+            yield v, fp
+    if not late or stop():
+        return
+    print(f"  {len(late)} Aufnahme(n) enden gerade erst, warte höchstens {RECORDING_S // 60} Minuten", flush=True)
+    age = min((datetime.now() - v.end_time.replace(tzinfo=None)).total_seconds() for v, _fp in late)
+    for _ in range(int(min(RECORDING_S - age, RECORDING_S)) + 5):
+        if stop():
+            return
+        if tick:
+            tick()          # Lebenszeichen
+        await asyncio.sleep(1)
+    days = {}
+    for v, fp in late:
+        day = v.start_time.date()
+        if day not in days:
+            try:
+                days[day] = await list_again(day)
+            except Exception as e:
+                print(f"  FEHLER: {day} nicht erneut abgefragt: {error_text(e)}", flush=True)
+                days[day] = []
+        same = [x for x in days[day] if x[0].start_time == v.start_time]
+        yield next((x for x in same if x[0].file_name == v.file_name), same[0] if same else (v, fp))
+
+
+async def download_clip(host, v, fp: Path, tmp: Path, retries: int, stop, on_chunk=None, on_retry=None) -> None:
+    """Clip v über die Zwischendatei tmp nach fp laden, bei Fehlern wiederholen. Der letzte Fehler kommt als Ausnahme.
+
+    Endet die Übertragung ohne Fehler, aber zu früh, gibt es ClipIncomplete. Das längere Stück bleibt dann
+    trotzdem unter fp liegen, falls die Größenangabe der Kamera nicht stimmt; weil es kleiner ist als
+    angegeben, versucht es der nächste Lauf erneut."""
+    last = None
+    for attempt in range(1, retries + 1):
+        try:
+            got = await _receive(host, v, tmp, on_chunk)
+            if got and got >= (v.size or 0):
+                os.replace(tmp, fp)
+                return
+            if attempt == retries or got == last or stop():     # zweimal gleich viel: Wiederholen hilft nicht
+                if got > (fp.stat().st_size if fp.exists() else 0):
+                    os.replace(tmp, fp)
+                attempt = retries
+            last = got
+            raise ClipIncomplete(f"unvollständig, {got} von {v.size or '?'} Bytes erhalten")
+        except Exception as e:      # 503 bei parallelem Zugriff, Verbindungsabbrüche
+            if attempt >= retries or disk_full(e) or stop():
+                raise
+            if on_retry:
+                on_retry(e)
+        finally:
+            tmp.unlink(missing_ok=True)
+        await asyncio.sleep(RETRY_WAIT_S * attempt)
+
+
+async def _receive(host, v, tmp: Path, on_chunk) -> int:
+    """Einmal laden; gibt die Zahl der Bytes zurück. Die Verbindung wird auch bei Fehlern geschlossen:
+    die Kamera erlaubt nur eine."""
+    dl = await host.download_vod(filename=v.file_name)
+    received = 0
+    try:
+        with open(tmp, "wb") as f:
+            while chunk := await dl.stream.read(1 << 20):
+                f.write(chunk)
+                received += len(chunk)
+                if on_chunk:
+                    on_chunk(len(chunk), received)
+    finally:
+        dl.close()
+    return received
 
 
 def clip_files(vods: list, target: Path) -> list[tuple]:
@@ -159,39 +261,55 @@ def append_lines(path: Path, lines: list[str]) -> None:
     if not lines:
         return
     data = "".join(line + "\n" for line in lines).encode("utf-8")
-    with open(path, "a+b") as fh:
-        if fh.seek(0, 2):
-            fh.seek(-1, 2)
-            if fh.read(1) != b"\n":
-                data = b"\n" + data
-        fh.write(data)
+    # Zwei Läufe dürfen gleichzeitig arbeiten (detect.py mit und ohne --redo-persons). Unter Windows ist Anhängen
+    # nicht unteilbar, ohne Sperre überschreibt einer die Zeilen des anderen.
+    lock = wait_for_lock(path.parent, "append")
+    try:
+        with open(path, "a+b") as fh:
+            if fh.seek(0, 2):
+                fh.seek(-1, 2)
+                if fh.read(1) != b"\n":
+                    data = b"\n" + data
+            fh.write(data)
+    finally:
+        lock.close()
+
+
+def jsonl_rows(path: Path):
+    """Zeilen einer JSONL-Datei; None für unlesbare (z. B. nach Stromausfall abgeschnittene)."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    row = None
+                yield row if isinstance(row, dict) else None
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """Zeilen einer JSONL-Datei; unlesbare (z. B. nach Stromausfall abgeschnittene) mit Hinweis überspringen."""
-    rows, bad = [], 0
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                row = None
-            if isinstance(row, dict):
-                rows.append(row)
-            else:
-                bad += 1
-    if bad:
+    """Wie jsonl_rows; unlesbare Zeilen mit Hinweis überspringen."""
+    rows = list(jsonl_rows(path))
+    if bad := rows.count(None):
         print(f"Hinweis: {bad} unlesbare Zeile(n) in {path} übersprungen", flush=True)
-    return rows
+    return [r for r in rows if r is not None]
 
 
-def read_done(path: Path) -> set[str]:
-    """done.txt: ein Clip je Zeile; Angaben hinter einem Tabulator gehören nicht zum Schlüssel."""
+def read_done(path: Path) -> list[list[str]]:
+    """done-Dateien: je Zeile die mit Tabulator getrennten Felder, zuerst der Clip. Weitere Felder können fehlen
+    (ältere Einträge):
+        <kamera>/done.txt      <datum>/<datei>, Dateigröße
+        <kamera>/done_v2.txt   <datum>/<datei>, ausgewertete Klassen, Zeitpunkt ("at" der Zeilen in events.jsonl)
+        plates/done.txt        <datei>, Kamera, Dateigröße, Zeitpunkt ("at" der Zeilen in tracks.jsonl)"""
     if not path.exists():
-        return set()
-    return {line.split("\t")[0].strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return [[x.strip() for x in line.split("\t")] for line in lines if line.strip()]
+
+
+def done_size(fields: list[str], i: int) -> int | None:
+    """Dateigröße aus Feld i eines done-Eintrags; None, wenn sie fehlt."""
+    return int(fields[i]) if len(fields) > i and fields[i].isdigit() else None
 
 
 def lock_folder(folder: Path, name: str):
@@ -212,6 +330,16 @@ def lock_folder(folder: Path, name: str):
     return fh
 
 
+def wait_for_lock(folder: Path, name: str, seconds: float = LOCK_WAIT_S):
+    """Wie lock_folder, wartet aber, bis die Sperre frei ist; danach TimeoutError."""
+    end = time.monotonic() + seconds
+    while (lock := lock_folder(folder, name)) is None:
+        if time.monotonic() > end:
+            raise TimeoutError(f"{folder / f'.{name}.lock'} ist seit {seconds:.0f} s gesperrt")
+        time.sleep(0.02)
+    return lock
+
+
 # ---------------------------------------------------------------------------
 # Clips und Bilder
 # ---------------------------------------------------------------------------
@@ -226,6 +354,12 @@ def find_clips(inputs: list[Path], date_from: str | None, date_to: str | None) -
             and (not date_from or v.parent.name >= date_from) and (not date_to or v.parent.name <= date_to)]
 
 
+def missing_inputs(inputs: list[Path]) -> str:
+    """Meldung zu fehlenden Eingaben, sonst "". Ohne sie sähe eine nicht eingehängte Platte wie "nichts zu tun" aus."""
+    missing = [str(p) for p in inputs if not p.exists()]
+    return f"FEHLER nicht gefunden: {', '.join(missing)} (Datenträger nicht verbunden?)" if missing else ""
+
+
 def save_image(path: Path, img) -> None:
     """Bild schreiben. cv2.imwrite scheitert unter Windows an Umlauten im Pfad und meldet das nur als False."""
     import cv2
@@ -233,6 +367,20 @@ def save_image(path: Path, img) -> None:
     if not ok:
         raise ValueError(f"Bild lässt sich nicht kodieren: {path.name}")
     path.write_bytes(data.tobytes())
+
+
+def center_path(traj: list, seams: tuple | list = ()) -> float:
+    """Bewegung = größte Entfernung der Boxmitte vom Startpunkt (normiert, |dx| + |dy|).
+
+    seams: Stellen in traj, an denen Bruchstücke verbunden wurden; der Sprung dort zählt nicht."""
+    pts = [((p[1] + p[3]) / 2, (p[2] + p[4]) / 2) for p in traj]
+    ox, oy = pts[0]             # wandert an jeder Nahtstelle um den Sprung mit
+    best = 0.0
+    for i, (x, y) in enumerate(pts):
+        if i in seams:
+            ox, oy = ox + x - pts[i - 1][0], oy + y - pts[i - 1][1]
+        best = max(best, abs(x - ox) + abs(y - oy))
+    return best
 
 
 # ---------------------------------------------------------------------------

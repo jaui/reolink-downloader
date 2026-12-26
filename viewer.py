@@ -19,6 +19,7 @@ import argparse
 import gzip
 import json
 import logging
+import mimetypes
 import re
 import secrets
 import socket
@@ -29,10 +30,11 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory
 
+from clip_common import jsonl_rows, read_config, read_done
 from timelapse import FILENAME_RE, parse_video_start
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -41,13 +43,18 @@ WATCHLIST_FILE = SCRIPT_DIR / "watchlist.json"
 KEYRING_SERVICE = "reolink-downloader"
 KEYRING_TOKEN_USER = "viewer-token"
 
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Bilder der Erkennung: ein Dateiname ohne Pfad, Laufwerk, Datenstrom ("x.jpg:y") und Windows-Gerätenamen
+IMAGE_RE = re.compile(r"""(?!(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])\s*\.)[^\\/:*?"<>|\x00-\x1f]+\.(?:jpe?g|png)""",
+                      re.IGNORECASE)
 MOVING_MIN_PATH = 0.05      # normierte Verschiebung des Box-Mittelpunkts
 NEAR_MIN_AREA = 0.02        # Box-Anteil am Bild für "nahe" Fahrzeuge
 MATCH_TOLERANCE_S = 10      # Main- und Sub-Dateinamen weichen ca. 2 s ab
 RULE_IOU = 0.5              # Fehlalarm-Regel: Mindestüberlappung der Box mit der Regel-Box
 SAME_IOU = 0.3              # Korrektur übertragen: alte und neue Box müssen sich so weit decken
 MAIN_OVERLAP_S = 1.0        # Main- und Sub-Spur: so lange gemeinsam im Bild (kurze Spuren: 30 %)
+MAIN_TIME_S, MAIN_IOU = 2.0, 0.3     # ... und an derselben Stelle: Boxen decken sich so weit, Zeit auf so viel genau
+MAIN_MIN_SIZE = 0.2         # ohne Ortsangaben: Größenverhältnis mindestens
 WEAK_CONF = 0.4             # Spur-Konfidenz darunter = unsicher (wenn nicht nachgeprüft)
 WEAK_SHORT = (3, 0.6)       # weniger Bilder und Spur-Konfidenz darunter = unsicher
 
@@ -68,7 +75,11 @@ def is_near(kind: str, area: float) -> bool:
     return kind != "vehicle" or area >= NEAR_MIN_AREA
 
 
-app = Flask(__name__)
+# Windows kann in der Registry andere Typen führen (.js als text/plain); mit nosniff liefe das Skript dann nicht
+for ext, mime in ((".js", "text/javascript"), (".css", "text/css"), (".jpg", "image/jpeg"), (".png", "image/png")):
+    mimetypes.add_type(mime, ext)
+
+app = Flask(__name__, root_path=str(SCRIPT_DIR))
 CFG: dict = {}              # wird in main() gesetzt
 
 
@@ -77,8 +88,7 @@ CFG: dict = {}              # wird in main() gesetzt
 # ---------------------------------------------------------------------------
 
 def load_config() -> dict:
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        return json.load(f)
+    return read_config(CONFIG_FILE)
 
 
 def plate_text(text: str) -> str:
@@ -166,7 +176,7 @@ def video_url(camera: str, date: str, name: str) -> str | None:
     for stream in ("sub", "main"):
         d = video_dir(camera, stream)
         if d and (d / date / name).exists():
-            return f"/video/{camera}/{stream}/{date}/{name}"
+            return quote(f"/video/{camera}/{stream}/{date}/{name}")
     return None
 
 
@@ -174,16 +184,9 @@ def video_url(camera: str, date: str, name: str) -> str | None:
 
 
 def iter_jsonl(path: Path):
-    if not path.exists():
-        return
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError:
-                    continue  # Zeile wird evtl. gerade geschrieben
+    """Lesbare Zeilen; eine unlesbare ist beschädigt oder wird gerade geschrieben."""
+    if path.exists():
+        yield from filter(None, jsonl_rows(path))
 
 
 def plate_summary(reads: list[dict], watchlist: list[dict]) -> dict | None:
@@ -219,7 +222,7 @@ def plate_summary(reads: list[dict], watchlist: list[dict]) -> dict | None:
         "n_total": sum(count.values()),
         "alternatives": [{"text": t, "n": count[t]} for t in ranked[1:4]],
         "match": match,
-        "img": f"/plates/plates/{best[text]['png']}" if best[text].get("png") else None,
+        "img": quote(f"/plates/plates/{best[text]['png']}") if best[text].get("png") else None,
     }
 
 
@@ -255,7 +258,9 @@ def track_entry(camera: str, tr: dict, key: str) -> dict:
     cls = tr.get("cls", "?")
     kind = kind_of(cls)
     area = tr.get("max_area", 0)
-    path = tr.get("path", 0)
+    path = tr.get("path")       # None: unbekannt (ältere Zeilen aus dem Main-Stream)
+    # Eine neue Auswertung kann denselben Bildnamen benutzen; der Zeitpunkt umgeht das alte Bild im Browser
+    version = f"?{quote(str(tr['at']))}" if tr.get("at") else ""
     return {
         "key": key,
         "kind": kind,
@@ -265,13 +270,14 @@ def track_entry(camera: str, tr: dict, key: str) -> dict:
         "t_last": tr.get("t_last", tr.get("t_first", 0)),
         "best_t": tr.get("best_t", tr.get("t_first", 0)),
         "area": round(area, 4),
-        "path": round(path, 3),
-        "moving": path >= MOVING_MIN_PATH,
+        "path": None if path is None else round(path, 3),
+        "moving": None if path is None else path >= MOVING_MIN_PATH,
         "near": is_near(kind, area),
         "conf": tr.get("max_conf"),
         "night": bool(tr.get("ir")),
         "box": tr.get("box"),
-        "crop": f"/crops/{camera}/{tr['crop']}" if tr.get("crop") else None,
+        "crop": quote(f"/crops/{camera}/{tr['crop']}") + version if tr.get("crop")
+        else quote(f"/plates/veh/{tr['veh_jpg']}") + version if tr.get("veh_jpg") else None,
         "plate": None,
         "weak": weak_reason(tr),
         "verify": tr.get("verify"),
@@ -282,16 +288,22 @@ def track_entry(camera: str, tr: dict, key: str) -> dict:
 OLD = "@v1"                 # Zusatz am Schlüssel alter Spuren, deren Nummer die Neuauswertung wieder benutzt
 
 
-def read_done_v2(path: Path) -> dict[str, set | None]:
-    """done_v2.txt: Clip -> neu ausgewertete Arten; None = alter Eintrag ohne diese Angabe."""
+def read_done_v2(path: Path) -> tuple[dict[str, set | None], dict[tuple[str, str], str]]:
+    """done_v2.txt: (Clip -> neu ausgewertete Arten; None = alter Eintrag ohne diese Angabe,
+    (Clip, Art) -> Zeitpunkt der letzten Auswertung, soweit er dabeisteht)."""
     out: dict[str, set | None] = {}
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
-        rel, _, groups = line.partition("\t")
-        rel = rel.strip()
-        if rel:
-            known = {g for g in groups.strip().split(",") if g}
-            out[rel] = (out.get(rel) or set()) | known or None
-    return out
+    latest: dict[tuple[str, str], str] = {}
+    for rel, *more in read_done(path):
+        known = {g for g in (more or [""])[0].split(",") if g}
+        out[rel] = (out.get(rel) or set()) | known or None
+        for kind in known if len(more) > 1 else ():
+            latest[rel, kind] = more[1]
+    return out, latest
+
+
+def outdated(tr: dict, at: str | None) -> bool:
+    """Stammt die Zeile aus einer anderen als der letzten Auswertung (Zeitpunkt at) ihres Clips?"""
+    return bool(at) and tr.get("at") != at
 
 
 def split_old(old: dict, new: dict, groups: set | None) -> tuple[dict, dict]:
@@ -341,17 +353,29 @@ def redone_at(cam_dir: Path, tr: dict) -> str | None:
     return datetime.fromtimestamp(mtime).isoformat(timespec="seconds")
 
 
-def assign_main_tracks(ev: dict, mains: list[tuple[dict, float, dict]]) -> None:
-    """Main-Stream-Spuren (Zeile, Zeitversatz, Eintrag) auf die Fahrzeuge eines Sub-Clips verteilen.
+def same_way(main: dict, offset: float, sub: dict) -> bool | None:
+    """Waren beide Spuren zu den gemeinsamen Zeiten meist an derselben Stelle? None: keine Ortsangaben (ältere Zeilen)."""
+    hits = []
+    for t, *box in main.get("traj") or []:
+        near = [q for q in sub.get("traj") or [] if abs(q[0] - t - offset) <= MAIN_TIME_S]
+        if near:
+            hits.append(any(iou(box, q[1:5]) >= MAIN_IOU for q in near))
+    return sum(hits) * 2 >= len(hits) if hits else None
 
-    Zugeordnet wird nur bei ausreichender zeitlicher Überlappung, am besten passende zuerst. Alle
-    übrigen Main-Spuren bleiben eigene Einträge, damit weder Auto noch Kennzeichen verloren gehen."""
+
+def assign_main_tracks(ev: dict, mains: list[tuple[dict, float, dict]], sub_rows: dict[str, dict]) -> None:
+    """Main-Stream-Spuren (Zeile, Zeitversatz, Eintrag) auf die Fahrzeuge eines Sub-Clips verteilen.
+    sub_rows: Zeilen der Sub-Spuren je Schlüssel.
+
+    Zugeordnet wird nur bei ausreichender zeitlicher Überlappung und passendem Ort (ohne Ortsangaben:
+    ähnlicher Größe), am besten passende zuerst. Alle übrigen Main-Spuren bleiben eigene Einträge, damit
+    weder Auto noch Kennzeichen verloren gehen."""
     vehicles = [t for t in ev["tracks"] if t["kind"] == "vehicle"]
     for _tr, offset, entry in mains:        # Zeiten auf den Sub-Clip beziehen
         for k in ("t_first", "t_last", "best_t"):
             entry[k] = round(entry[k] + offset, 1)
     pairs = []
-    for i, (_tr, _offset, m) in enumerate(mains):
+    for i, (tr, offset, m) in enumerate(mains):
         for j, t in enumerate(vehicles):
             ov = time_overlap(m, t)
             shorter = min(m["t_last"] - m["t_first"], t["t_last"] - t["t_first"])
@@ -359,6 +383,9 @@ def assign_main_tracks(ev: dict, mains: list[tuple[dict, float, dict]]) -> None:
                 continue
             total = max(m["t_last"], t["t_last"]) - min(m["t_first"], t["t_first"])
             size = min(m["area"], t["area"]) / (max(m["area"], t["area"]) or 1)
+            same = same_way(tr, offset, sub_rows.get(t["key"], {}))
+            if same is False or (same is None and size < MAIN_MIN_SIZE):
+                continue                    # z. B. ein vorbeifahrendes Auto vor einem geparkten
             pairs.append(((ov + 0.5) / (total + 0.5) * size, -i, -j))
     taken: dict[int, int] = {}
     for _score, i, j in sorted(pairs, reverse=True):
@@ -410,6 +437,7 @@ def build_events() -> dict:
     watchlist = load_watchlist()
     events: dict[str, dict] = {}
     reused: dict[str, str | None] = {}
+    sub_rows: dict[str, dict] = {}          # Zeilen der sichtbaren Sub-Spuren
 
     def event(camera: str, start: datetime, name: str, source: str) -> dict:
         eid = f"{camera}/{Path(name).stem}"
@@ -426,12 +454,14 @@ def build_events() -> dict:
     # kann ein Clip zweimal in der Datei stehen). Clips in done_v2.txt wurden neu ausgewertet.
     for cam_dir in sorted(p for p in det_dir.iterdir() if p.is_dir() and p.name != "plates"):
         camera = cam_dir.name
-        done_v2 = read_done_v2(cam_dir / "done_v2.txt")
-        clips: dict[str, tuple[dict, dict]] = {}       # Clip -> (alte Spuren, Spuren im Format v2)
+        done_v2, latest = read_done_v2(cam_dir / "done_v2.txt")
+        # Clip -> (alte Spuren, Spuren im Format v2, davon durch eine weitere Auswertung ersetzte)
+        clips: dict[str, tuple[dict, dict, dict]] = {}
         for tr in iter_jsonl(cam_dir / "events.jsonl"):
-            clip = clips.setdefault(tr.get("video", ""), ({}, {}))
-            clip[tr.get("v", 1) >= 2][track_key(camera, tr)] = tr
-        for rel, (old, new) in clips.items():
+            rel, v2 = tr.get("video", ""), tr.get("v", 1) >= 2
+            i = 2 if v2 and outdated(tr, latest.get((rel, kind_of(tr.get("cls", "?"))))) else int(v2)
+            clips.setdefault(rel, ({}, {}, {}))[i][track_key(camera, tr)] = tr
+        for rel, (old, new, replaced) in clips.items():
             start = parse_video_start(Path(rel))
             if start is None:
                 continue
@@ -440,7 +470,9 @@ def build_events() -> dict:
                 old, gone = split_old(old, new, done_v2[rel])
             elif old:
                 new = {}        # Neuauswertung noch nicht abgeschlossen
+            gone.update(replaced)
             ev = event(camera, start, Path(rel).name, "sub")
+            sub_rows.update({**old, **new})
             for key, tr in {**old, **new}.items():
                 entry = track_entry(camera, tr, key)
                 if key in old and rel in done_v2 and done_v2[rel] is None and entry["kind"] == "person":
@@ -460,26 +492,57 @@ def build_events() -> dict:
     for ev in events.values():
         by_cam_time[ev["camera"]].append(ev)
     mains: dict[str, tuple[dict, list]] = {}
-    rows = iter_jsonl(det_dir / "plates" / "tracks.jsonl")
-    for key, tr in {track_key(plates_prefix(tr), tr): tr for tr in rows}.items():
+    latest = {(name, (more or [""])[0]): more[2] for name, *more in read_done(det_dir / "plates" / "done.txt")
+              if len(more) > 2}
+    current: dict[str, dict] = {}
+    replaced: dict[str, dict] = {}
+    for tr in iter_jsonl(det_dir / "plates" / "tracks.jsonl"):
+        rows = replaced if outdated(tr, latest.get((tr.get("video"), tr.get("camera") or ""))) else current
+        rows[track_key(plates_prefix(tr), tr)] = tr
+    main_events: dict[tuple, dict] = {}         # (Kamera, Clip) -> Ereignis, in dem dessen Spuren stehen
+
+    def main_entry(key: str, tr: dict) -> dict:
+        entry = track_entry(tr.get("camera") or CFG["plates_camera"], tr, key)
+        entry["color"] = tr.get("color")
+        entry["plate"] = plate_summary(tr.get("reads", []), watchlist)
+        return entry
+
+    def sub_event(camera: str, start: datetime) -> dict | None:
+        """Ereignis des Sub-Clips, der zur selben Zeit begann."""
+        ev = min(by_cam_time[camera], key=lambda e: abs(e["clip_start"] - start), default=None)
+        return ev if ev and abs((ev["clip_start"] - start).total_seconds()) <= MATCH_TOLERANCE_S else None
+
+    for key, tr in current.items():
         start = parse_video_start(Path(tr.get("video", "")))
         if start is None:
             continue
         plates_cam = tr.get("camera") or CFG["plates_camera"]
-        entry = track_entry(plates_cam, tr, key)
-        entry["crop"] = f"/plates/veh/{tr['veh_jpg']}" if tr.get("veh_jpg") else None
-        entry["color"] = tr.get("color")
-        entry["plate"] = plate_summary(tr.get("reads", []), watchlist)
-        candidates = [e for e in by_cam_time[plates_cam]
-                      if abs((e["clip_start"] - start).total_seconds()) <= MATCH_TOLERANCE_S]
-        if candidates:
-            ev = min(candidates, key=lambda e: abs((e["clip_start"] - start).total_seconds()))
+        entry = main_entry(key, tr)
+        ev = sub_event(plates_cam, start)
+        if ev:
             offset = (start - ev["clip_start"]).total_seconds()
             mains.setdefault(ev["id"], (ev, []))[1].append((tr, offset, entry))
         else:
-            event(plates_cam, start, Path(tr["video"]).name, "main")["tracks"].append(entry)
+            ev = event(plates_cam, start, Path(tr["video"]).name, "main")
+            ev["tracks"].append(entry)
+        main_events[tr.get("camera"), tr["video"]] = ev
     for ev, tracks in mains.values():
-        assign_main_tracks(ev, tracks)
+        assign_main_tracks(ev, tracks, sub_rows)
+    # Von einer neuen Auswertung desselben Main-Clips ersetzt: nur noch wichtig, falls dort korrigiert wurde
+    for key, tr in replaced.items():
+        start, plates_cam = parse_video_start(Path(tr["video"])), tr.get("camera") or CFG["plates_camera"]
+        if start is None:
+            continue
+        ev = main_events.get((tr.get("camera"), tr["video"])) or sub_event(plates_cam, start) \
+            or event(plates_cam, start, Path(tr["video"]).name, "main")
+        entry = main_entry(key, tr)
+        if key in current:
+            entry["key"] = key + OLD
+            reused[key] = redone_at(det_dir, current[key])
+        target = successor(tr, {k: t for k, t in current.items()
+                                if (t.get("camera"), t["video"]) == (tr.get("camera"), tr["video"])})
+        in_sub = {m["key"]: into for m, into, main in ev["hidden"] if main}
+        ev["hidden"].append((entry, in_sub.get(target, target), target in in_sub))
 
     out = [finish_event(ev, ev["tracks"]) for ev in events.values() if ev["tracks"]]
     out.sort(key=lambda e: e["start"])
@@ -540,10 +603,14 @@ def read_labels(con: sqlite3.Connection) -> dict:
     return {r["key"]: dict(r) for r in con.execute("SELECT * FROM labels")}
 
 
+def read_rules(con: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM rules ORDER BY id")]
+
+
 def load_labels() -> tuple[dict, list]:
     with db() as con:
         labels = read_labels(con)
-        rules = [dict(r) for r in con.execute("SELECT * FROM rules ORDER BY id")]
+        rules = read_rules(con)
     return labels, rules
 
 
@@ -556,7 +623,7 @@ def iou(a, b) -> float:
 
 
 def rule_hit(camera: str, t: dict, rules: list) -> dict | None:
-    if t["moving"] or not t.get("box"):
+    if t["moving"] is not False or not t.get("box"):
         return None
     for r in rules:
         if r["camera"] == camera and r["cls"] == t["orig_cls"] \
@@ -665,7 +732,7 @@ _cache_lock = threading.Lock()
 def cache_key() -> tuple:
     det_dir: Path = CFG["det_dir"]
     files = [WATCHLIST_FILE, det_dir / "plates" / "tracks.jsonl"]
-    files += [p / name for p in det_dir.iterdir() if p.is_dir() for name in ("events.jsonl", "done_v2.txt")]
+    files += [p / name for p in det_dir.iterdir() if p.is_dir() for name in ("events.jsonl", "done_v2.txt", "done.txt")]
     # Videos tauchen nach und nach auf -> grob mit einbeziehen (Minutentakt)
     return tuple((str(f), f.stat().st_mtime_ns if f.exists() else 0) for f in files) + (
         int(datetime.now().timestamp() // 60),)
@@ -734,14 +801,17 @@ def check_token():
     if not secrets.compare_digest(given.encode(), token.encode()):
         abort(403)
     if request.args.get("token") and request.endpoint == "index":
-        # Startseite ohne Token in Adresszeile, Verlauf und Lesezeichen (Cookie setzt set_token_cookie)
+        # Startseite ohne Token in Adresszeile, Verlauf und Lesezeichen (Cookie setzt finish_response)
         rest = [(k, v) for k, v in request.args.items(multi=True) if k != "token"]
         return redirect("/" + (f"?{urlencode(rest)}" if rest else ""))
     return None
 
 
 @app.after_request
-def set_token_cookie(resp):
+def finish_response(resp):
+    # Fremde Seiten sollen den Viewer nicht unsichtbar einbetten, Dateien gelten nur als das, was sie sind
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
     token = CFG.get("token")
     if token and request.args.get("token") == token:
         # Lax statt Strict: sonst fehlt das Cookie nach der Umleitung, wenn der Link aus einer anderen
@@ -848,14 +918,15 @@ def api_rule_add():
     Klasse an derselben Stelle (Box-Überlappung >= RULE_IOU) dieser Kamera."""
     body = json_body()
     camera, event_id, t = find_track(str(body.get("key", "")))
-    if t["moving"] or not t.get("box"):
+    if t["moving"] is not False or not t.get("box"):
         abort(400)
     x0, y0, x1, y1 = t["box"]
     with db() as con:
-        cur = con.execute(
+        con.execute("BEGIN IMMEDIATE")
+        rule = rule_hit(camera, t, read_rules(con))     # Doppelklick: es gibt schon eine passende Regel
+        rule_id = rule["id"] if rule else con.execute(
             "INSERT INTO rules (camera, cls, x0, y0, x1, y1, source, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (camera, t["orig_cls"], x0, y0, x1, y1, t["key"], datetime.now().isoformat(timespec="seconds")))
-        rule_id = cur.lastrowid
+            (camera, t["orig_cls"], x0, y0, x1, y1, t["key"], datetime.now().isoformat(timespec="seconds"))).lastrowid
     global _labels_version
     _labels_version += 1
     return jsonify(changed_events(events_with_rule(rule_id) | {event_id}))
@@ -865,7 +936,9 @@ def api_rule_add():
 def api_rule_delete(rule_id):
     ids = events_with_rule(rule_id)
     with db() as con:
-        con.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+        # samt gleichen Regeln, die früher ein Doppelklick angelegt hat: sonst gälte die andere weiter
+        con.execute("DELETE FROM rules WHERE (camera, cls, x0, y0, x1, y1) = "
+                    "(SELECT camera, cls, x0, y0, x1, y1 FROM rules WHERE id = ?)", (rule_id,))
     return jsonify(changed_events(ids))
 
 
@@ -873,13 +946,12 @@ STALE_S = 90   # ohne Lebenszeichen länger als das gilt ein laufender Download 
 
 
 def detected_per_day(path: Path, camera: str | None = None) -> dict[str, int]:
-    """done.txt -> Anzahl erledigter Clips je Datum (Stufe 1: 'datum/datei', Stufe 2: 'datei[<Tab>kamera]').
+    """done.txt -> Anzahl erledigter Clips je Datum (Format: siehe read_done).
     camera: nur deren Clips; Zeilen ohne Kamera gehören zur --plates-camera."""
     clips = set()
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
-        name, _, cam = line.partition("\t")
-        m = FILENAME_RE.search(name.strip())
-        if m and (camera is None or (cam.strip() or CFG["plates_camera"]) == camera):
+    for name, *more in read_done(path):
+        m = FILENAME_RE.search(name)
+        if m and (camera is None or (more and more[0] or CFG["plates_camera"]) == camera):
             clips.add((m.group(1), m.group(0)))
     out: dict[str, int] = defaultdict(int)
     for date, _name in clips:
@@ -895,7 +967,7 @@ def build_status() -> dict:
     for f in sorted(status_dir.glob("*.json")) if status_dir.is_dir() else []:
         try:
             job = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         updated = datetime.fromisoformat(job.get("updated", job.get("started")))
         age = (now - updated).total_seconds()
@@ -937,24 +1009,31 @@ def api_status():
     return resp
 
 
+def send_image(folder: Path, filename: str):
+    if not IMAGE_RE.fullmatch(filename):
+        abort(404)
+    return send_from_directory(folder, filename, max_age=86400)
+
+
 @app.get("/crops/<camera>/<path:filename>")
 def crops(camera, filename):
-    cam_dir = CFG["det_dir"] / camera
-    if camera == "plates" or not (cam_dir / "events.jsonl").exists():
+    # Nur vorhandene Unterordner, verglichen über die Namen: ein absoluter Pfad oder \\server\freigabe in camera
+    # würde den Erkennungsordner sonst ersetzen, und schon das Nachsehen dort wäre ein fremder Zugriff
+    if camera == "plates" or camera not in {p.name for p in CFG["det_dir"].iterdir() if p.is_dir()}:
         abort(404)
-    return send_from_directory(cam_dir / "crops", filename, max_age=86400)
+    return send_image(CFG["det_dir"] / camera / "crops", filename)
 
 
 @app.get("/plates/<kind>/<path:filename>")
 def plates(kind, filename):
     if kind not in ("veh", "plates"):
         abort(404)
-    return send_from_directory(CFG["det_dir"] / "plates" / kind, filename, max_age=86400)
+    return send_image(CFG["det_dir"] / "plates" / kind, filename)
 
 
 @app.get("/video/<camera>/<stream>/<date>/<filename>")
 def video(camera, stream, date, filename):
-    if stream not in ("sub", "main") or not DATE_RE.match(date) or not FILENAME_RE.fullmatch(filename):
+    if stream not in ("sub", "main") or not DATE_RE.fullmatch(date) or not FILENAME_RE.fullmatch(filename):
         abort(404)
     d = video_dir(camera, stream)
     if d is None:
@@ -990,7 +1069,8 @@ def main():
     parser.add_argument("--host", default="127.0.0.1",
                         help="Adresse (Standard: 127.0.0.1; 0.0.0.0 für Zugriff im LAN, dann mit Token)")
     parser.add_argument("--new-token", action="store_true",
-                        help="neues Zugangs-Token erzeugen (alte Links und Cookies werden ungültig)")
+                        help="neues Zugangs-Token erzeugen (alte Links und Cookies werden ungültig; ein laufender "
+                             "Viewer nimmt sie noch an, bis er neu gestartet wird)")
     parser.add_argument("--det-dir", type=Path, default=None,
                         help="Ordner mit den Erkennungsdaten (Standard: <output_dir>/detections)")
     parser.add_argument("--plates-camera", default="garage2",
@@ -1023,8 +1103,8 @@ def main():
           f"{'' if WATCHLIST_FILE.exists() else ' (keine watchlist.json)'}")
     if local:
         if args.new_token:
-            print("Neues Zugangs-Token gespeichert, alte Links und Cookies sind ungültig. "
-                  "Den neuen Link zeigt der nächste Start mit --host 0.0.0.0.")
+            print("Neues Zugangs-Token gespeichert. Alte Links und Cookies gelten noch, solange ein schon "
+                  "laufender Viewer nicht neu gestartet wird. Den neuen Link zeigt der nächste Start mit --host 0.0.0.0.")
         print(f"Viewer: http://{args.host}:{args.port}/")
     else:
         print("ACHTUNG: Viewer ist im Netzwerk erreichbar, Zugriff nur mit Token.")

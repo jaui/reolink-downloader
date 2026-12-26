@@ -7,7 +7,8 @@ Fahrzeugbox >= --min-plate-area des Bildes groß ist, sucht fast-alpr im Ausschn
 Auflösung nach Kennzeichen und liest sie. Tracks, die mindestens einmal --keep-area erreichen,
 landen in <out>/tracks.jsonl mit allen Lesungen; Bildausschnitte in <out>/veh/, Kennzeichen in
 <out>/plates/. Fortsetzbar über <out>/done.txt. Mit --camera stehen Zeilen und done-Einträge mit dem
-Kameranamen in den Dateien, damit sich gleichnamige Clips mehrerer Kameras nicht mischen. Mehrheitslesung und Watchlist-Abgleich macht viewer.py.
+Kameranamen in den Dateien, damit sich gleichnamige Clips mehrerer Kameras nicht mischen.
+Mehrheitslesung und Watchlist-Abgleich macht viewer.py.
 
 Läuft im ALPR-venv (c:\\localapps\\alpr\\venv: torch CPU, ultralytics, fast-alpr, truststore), z. B.:
     c:\\localapps\\alpr\\venv\\Scripts\\python plates_scan.py --camera garage2 --from 2026-11-17
@@ -17,6 +18,7 @@ import argparse
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import truststore
@@ -25,8 +27,8 @@ truststore.inject_into_ssl()   # Python kann die Zertifikatskette dieses Rechner
 
 import numpy as np  # noqa: E402
 
-from clip_common import (append_lines, find_clips, lock_folder, probe_video, raw_frames,  # noqa: E402
-                         save_image)
+from clip_common import (append_lines, center_path, disk_full, done_size, find_clips, lock_folder,  # noqa: E402
+                         missing_inputs, probe_video, raw_frames, read_config, read_done, save_image)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
@@ -65,8 +67,7 @@ def color_name(bgr) -> str:
 
 def camera_paths(name: str) -> tuple[Path, Path]:
     """(Main-Stream-Ordner, Standard-Ausgabeordner) einer Kamera aus config.json."""
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        config = json.load(f)
+    config = read_config(CONFIG_FILE)
     root = Path(config.get("output_dir", "downloads"))
     root = root if root.is_absolute() else SCRIPT_DIR / root
     for cam in config.get("cameras", []):
@@ -75,7 +76,8 @@ def camera_paths(name: str) -> tuple[Path, Path]:
     sys.exit(f"Fehler: Kamera '{name}' nicht in config.json")
 
 
-def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
+def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict], str]:
+    """Clip auswerten; gibt (Bilder, behaltene Spuren, Zeitpunkt der Auswertung) zurück."""
     import cv2
     from ultralytics import YOLO
     W, H, duration = probe_video(video)
@@ -95,12 +97,13 @@ def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
         for bx, tid, c in zip(r.boxes.xyxy.tolist(), r.boxes.id.int().tolist(), r.boxes.cls.int().tolist()):
             x1, y1, x2, y2 = map(int, bx)
             area = (x2 - x1) * (y2 - y1) / (W * H)
-            tr = tracks.setdefault(tid, {"cls": CLS[c], "max_area": 0, "t_first": t, "reads": [],
+            tr = tracks.setdefault(tid, {"cls": CLS[c], "max_area": 0, "t_first": t, "reads": [], "traj": [], "pngs": {},
                                          "ir": sat < IR_MAX_SATURATION})
             tr["t_last"] = t
+            tr["traj"].append([round(t, 1), round(x1 / W, 3), round(y1 / H, 3), round(x2 / W, 3), round(y2 / H, 3)])
             crop = f[max(y1, 0):y2, max(x1, 0):x2]
             if area > tr["max_area"]:
-                tr.update(max_area=area, best=crop.copy(), best_t=t)
+                tr.update(max_area=area, best=crop.copy(), best_t=t, box=tr["traj"][-1][1:])
             if area < args.min_plate_area:
                 continue
             for d in alpr.detector.predict(crop):
@@ -109,8 +112,10 @@ def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
                 px1, py1 = max(bb.x1 - pw // 10, 0), max(bb.y1 - ph // 5, 0)
                 px2, py2 = min(bb.x2 + pw // 10, crop.shape[1]), min(bb.y2 + ph // 5, crop.shape[0])
                 pr = alpr.ocr.predict(crop[max(bb.y1, 0):bb.y2, max(bb.x1, 0):bb.x2])
-                png = f"{stem}_tr{tid}_t{t:05.1f}.png"
-                save_image(out / "plates" / png, crop[py1:py2, px1:px2])
+                base = f"{stem}_tr{tid}_t{t:05.1f}"         # weitere Kennzeichen im selben Bild: ..._2.png usw.
+                n = sum(p.startswith(base) for p in tr["pngs"])
+                png = f"{base}_{n + 1}.png" if n else f"{base}.png"
+                tr["pngs"][png] = crop[py1:py2, px1:px2].copy()
                 conf = float(np.mean(pr.confidence)) if pr and pr.confidence else 0.0
                 tr["reads"].append({"t": t, "text": pr.text if pr else "", "conf": round(conf, 3),
                                     "det_conf": round(float(d.confidence), 3), "plate_w": int(pw), "png": png})
@@ -120,26 +125,32 @@ def process(video: Path, out: Path, alpr, args) -> tuple[int, list[dict]]:
         if tr["max_area"] < args.keep_area:
             continue
         best = tr.pop("best")
+        for png, img in tr.pop("pngs").items():     # erst jetzt: Bilder verworfener Spuren zeigt niemand an
+            save_image(out / "plates" / png, img)
         veh = f"{stem}_tr{tid}.jpg"
         s = min(800 / max(best.shape[:2]), 1)
         save_image(out / "veh" / veh, cv2.resize(best, None, fx=s, fy=s))
         tr.update(video=video.name, track=tid, color=color_name(best), veh_jpg=veh,
-                  max_area=round(tr["max_area"], 4), **({"camera": args.camera} if args.camera else {}))
+                  max_area=round(tr["max_area"], 4), path=round(center_path(tr["traj"]), 3),
+                  **({"camera": args.camera} if args.camera else {}))
         kept.append(tr)
+    # Derselbe Zeitpunkt steht in done.txt: der Viewer erkennt daran Zeilen, die eine spätere Auswertung ersetzt hat
+    at = datetime.now().isoformat(timespec="milliseconds")
     # In einem Schritt anhängen: ein Abbruch hinterlässt keine halben Clips
-    append_lines(out / "tracks.jsonl", [json.dumps(tr) for tr in kept])
-    return i, kept
+    append_lines(out / "tracks.jsonl", [json.dumps({**tr, "at": at}) for tr in kept])
+    return i, kept, at
 
 
 def open_clips(videos: list[Path], donef: Path, camera: str | None) -> list[Path]:
-    """Noch nicht bearbeitete Clips. done.txt: '<datei>' (alte Einträge und Läufe ohne --camera)
-    oder '<datei><Tab><kamera>'. Einträge ohne Kamera gelten für jede Kamera, damit alte Clips
-    nicht ein zweites Mal ausgewertet werden."""
-    done = set()
-    for line in donef.read_text(encoding="utf-8").splitlines() if donef.exists() else []:
-        name, _, cam = line.partition("\t")
-        done.add((name.strip(), cam.strip()))
-    return [v for v in videos if (v.name, "") not in done and (v.name, camera or "") not in done]
+    """Noch nicht bearbeitete Clips und solche, die seitdem mit anderer Größe neu geladen wurden (Format von
+    done.txt: siehe read_done). Einträge ohne Kamera (alte und Läufe ohne --camera) gelten für jede Kamera,
+    Einträge ohne Größe für jede Größe, damit alte Clips nicht ein zweites Mal ausgewertet werden."""
+    done = {(f[0], (f[1:2] or [""])[0]): done_size(f, 2) for f in read_done(donef)}
+
+    def is_done(v: Path) -> bool:
+        sizes = [done[k] for k in ((v.name, ""), (v.name, camera or "")) if k in done]
+        return bool(sizes) and (None in sizes or not v.exists() or v.stat().st_size in sizes)
+    return [v for v in videos if not is_done(v)]
 
 
 def main():
@@ -176,19 +187,25 @@ def main():
     donef = out / "done.txt"
     todo = open_clips(videos, donef, args.camera)
     print(f"{len(todo)} von {len(videos)} Clips zu bearbeiten")
-    if not todo:
-        return
-    alpr = load_models(args.models)
+    missing = missing_inputs(inputs)
+    if missing:
+        print(missing)
+    alpr = load_models(args.models) if todo else None
     for video in todo:
         t0 = time.time()
         try:
-            frames, kept = process(video, out, alpr, args)
+            size = video.stat().st_size
+            frames, kept, at = process(video, out, alpr, args)
+            append_lines(donef, [f"{video.name}\t{args.camera or ''}\t{size}\t{at}"])
         except Exception as e:
             print(f"{video.name}: FEHLER {type(e).__name__}: {e} - Clip bleibt offen", flush=True)
+            if disk_full(e):
+                sys.exit("Fehler: Datenträger voll, abgebrochen")      # die übrigen Clips scheitern genauso
             continue
-        append_lines(donef, [f"{video.name}\t{args.camera}" if args.camera else video.name])
         print(f"{video.name}: {frames} Bilder, {len(kept)} Fahrzeug(e), "
               f"{sum(len(t['reads']) for t in kept)} Lesungen, {time.time() - t0:.0f}s", flush=True)
+    if missing:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

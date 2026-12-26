@@ -1,3 +1,8 @@
+import pathlib
+from urllib.parse import quote
+
+import pytest
+
 from conftest import CLIP, main_track, track
 
 REL = f"{CLIP[:10]}/{CLIP}.mp4"
@@ -353,3 +358,249 @@ def test_status_shows_missing_clips_and_running_detection(viewer):
     s = viewer.client.get("/api/status").json
     assert s["jobs"][0]["totals"]["failed"] == 1 and s["jobs"][0]["totals"]["list_failed"] == 0
     assert s["detectors"]["garage2"]["age"] < 60
+
+
+# --- Runde 2 ---
+
+@pytest.fixture
+def spy(monkeypatch):
+    """Zugriffe auf fremde Pfade abfangen, ohne sie auszuführen (nie wirklich ins Netz)."""
+    import os
+    seen = []
+
+    def guard(module, name):
+        real = getattr(module, name)
+
+        def call(path, *a, **k):
+            if isinstance(path, (str, os.PathLike)) and "evil" in os.fspath(path):
+                seen.append(os.fspath(path))
+                raise FileNotFoundError(path)
+            return real(path, *a, **k)
+        monkeypatch.setattr(module, name, call)
+    for name in ("stat", "lstat", "scandir", "listdir", "open"):
+        guard(os, name)
+    for name in ("exists", "isfile", "isdir"):
+        guard(os.path, name)
+    real_exists = pathlib.Path.exists
+    monkeypatch.setattr(pathlib.Path, "exists",
+                        lambda self, **k: (seen.append(str(self)), False)[1] if "evil" in str(self) else real_exists(self, **k))
+    return seen
+
+
+def image(viewer, rel):
+    p = viewer.det / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"bild")
+    return p
+
+
+def test_crops_only_from_existing_cameras(viewer, spy, tmp_path_factory):
+    """Befund 1"""
+    viewer.events([])
+    image(viewer, "garage2/crops/x.jpg")
+    outside = tmp_path_factory.mktemp("fremd")
+    (outside / "crops").mkdir()
+    for f in ("events.jsonl", "crops/x.html", "crops/x.jpg"):
+        (outside / f).write_text("<script>fetch('/api/events')</script>")
+    drive = outside.drive or "C:"
+    names = [str(outside), "\\\\?\\" + str(outside), outside.as_posix(), drive, drive + "garage2", "\\\\evil.example\\share",
+             "//evil.example/share", "\\\\?\\UNC\\evil.example\\share", "..", ".", "", "..\\detections\\garage2",
+             "garage2\\..\\garage2", "garage2.", "garage2 ", "garage2\x00", "plates", "nichtda"]
+    for name in names:
+        for f in ("x.jpg", "x.html"):
+            assert viewer.client.get(f"/crops/{quote(name, safe='')}/{f}").status_code in (404, 308), name
+    assert spy == []
+    assert viewer.client.get("/crops/garage2/x.jpg").data == b"bild"
+
+
+def test_only_images_are_served(viewer, spy):
+    viewer.events([])
+    image(viewer, "../geheim.jpg")
+    image(viewer, "plates/geheim.jpg")
+    for folder in ("garage2/crops", "plates/veh", "plates/plates"):
+        for f in ("x.jpg", "x.png", "x.html", "x.svg", "x.db", "x"):
+            image(viewer, f"{folder}/{f}")
+    for url in ("/crops/garage2/", "/plates/veh/", "/plates/plates/"):
+        assert viewer.client.get(url + "x.jpg").mimetype == "image/jpeg"
+        assert viewer.client.get(url + "x.png").mimetype == "image/png"
+        for f in ("x.html", "x.svg", "x.db", "x", "x.jpg:y.jpg", "x.html:y.jpg", "x.jpg::$DATA", "x.jpg.", "x.jpg ", "NUL.jpg", "con.x.png",
+                  "COM1.jpg", "C:x.jpg", "..\\geheim.jpg", "../geheim.jpg", "../../../geheim.jpg", "..\\..\\..\\geheim.jpg",
+                  "\\\\evil.example\\share\\x.jpg", "//evil.example/share/x.jpg", "x.jpg\n", "x\x00.jpg"):
+            # 308: Flask fasst "//" in der Adresse zusammen, bevor die Route gefragt wird
+            assert viewer.client.get(url + quote(f, safe="")).status_code in (404, 308), f
+    assert spy == []
+
+
+def test_videos_only_by_their_name(viewer, spy):
+    day, name = CLIP[:10], f"{CLIP}.mp4"
+    for d in (day, "x"):
+        p = viewer.root / "garage2_sub_192.0.2.1" / d / name
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"video")
+    good = f"/video/garage2/sub/{day}/{name}"
+    assert viewer.client.get(good).data == b"video"
+    for camera in ("\\\\evil.example\\share", "C:", "..", "nichtda"):
+        assert viewer.client.get(good.replace("garage2", quote(camera, safe=""))).status_code in (404, 308)
+    for bad in (f"{name}:x", f"{name}::$DATA", f"..\\{name}", f"C:{name}", name + "\n", name + "."):
+        assert viewer.client.get(good.replace(name, quote(bad, safe=""))).status_code == 404
+    for bad in ("x", "..", day + "\n", "\\\\evil.example\\share"):
+        assert viewer.client.get(f"/video/garage2/sub/{quote(bad, safe='')}/{name}").status_code in (404, 308)
+    assert spy == []
+
+
+def test_camera_name_with_special_characters(viewer):
+    name = "Hof #1 50% Süd+"
+    viewer.m.CFG["config"]["cameras"].append({"name": name, "host": "192.0.2.3"})
+    image(viewer, f"{name}/crops/a.jpg")
+    clip = viewer.root / f"{name}_sub_192.0.2.3" / CLIP[:10] / f"{CLIP}.mp4"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"video")
+    viewer.events([track(CLIP, "person", 1, 0, 5, crop="a.jpg")], camera=name)
+    ev, = viewer.get()["events"]
+    assert viewer.client.get(ev["tracks"][0]["crop"]).data == b"bild"
+    assert viewer.client.get(ev["video"]).data == b"video"
+
+
+# Zeitpunkte zweier Auswertungen desselben Clips (nach dem Nachladen oder mit --redo-persons)
+AT1, AT2 = "2026-12-01T16:00:00.000", "2026-12-01T18:00:00.000"
+
+
+def test_second_evaluation_replaces_the_first(viewer):
+    """Befund 5: der Teilclip wurde ausgewertet, danach der vollständige."""
+    viewer.events([track(CLIP, "person", 1, 0, 3, at=AT1), track(CLIP, "person", 2, 0, 3, at=AT1)])
+    viewer.done_v2(f"{REL}\tperson,bike\t{AT1}")
+    assert len(viewer.track_list()) == 2
+    viewer.label(f"garage2/{CLIP}/person/2", cls="fp")
+    viewer.events([track(CLIP, "person", 3, 0, 9, at=AT2)], "a")
+    assert len(viewer.track_list()) == 2                # noch nicht abgeschlossen
+    viewer.done_v2(f"{REL}\tperson,bike\t{AT1}", f"{REL}\tperson,bike\t{AT2}")
+    t, = viewer.track_list()
+    assert t["key"].endswith("person/3") and t["cls"] == "fp"       # die Korrektur zieht mit um
+
+
+def test_second_evaluation_keeps_other_classes(viewer):
+    viewer.events([track(CLIP, "car", 1, 0, 3, at=AT1), track(CLIP, "person", 2, 0, 3, at=AT1),
+                   track(CLIP, "person", 2, 0, 9, at=AT2)])
+    viewer.done_v2(f"{REL}\tperson,bike,vehicle\t{AT1}", f"{REL}\tperson\t{AT2}")
+    assert sorted((t["cls"], t["t_last"]) for t in viewer.track_list()) == [("car", 3), ("person", 9)]
+
+
+def test_second_evaluation_of_a_main_clip(viewer):
+    viewer.plates([main_track(CLIP, 1, 0, 3, "ABX123", at=AT1, camera="hof"), main_track(CLIP, 2, 0, 3, "XYZ789", at=AT1, camera="hof")])
+    viewer.write("plates/done.txt", [f"{CLIP}.mp4\thof\t100\t{AT1}"])
+    assert len(viewer.track_list()) == 2
+    viewer.label(f"plates@hof/{CLIP}/car/1", plate="ABC123")
+    viewer.plates([main_track(CLIP, 1, 0, 9, "ABX123", at="2999-01-01T00:00:00.000", camera="hof")], "a")
+    viewer.write("plates/done.txt", [f"{CLIP}.mp4\thof\t900\t2999-01-01T00:00:00.000"], "a")
+    t, = viewer.track_list()
+    assert t["t_last"] == 9 and plate(t) == "ABC123"
+    # Dieselbe Korrektur gilt auch, wenn die neue Main-Spur in einem Sub-Auto aufgeht
+    viewer.events([track(CLIP, "car", 1, 0, 9)], camera="hof")
+    t, = viewer.track_list()
+    assert t["key"] == f"hof/{CLIP}/car/1" and plate(t) == "ABC123"
+    with viewer.m.app.app_context():
+        assert viewer.m.detected_per_day(viewer.det / "plates/done.txt", "hof") == {"2026-12-01": 1}
+
+
+def test_correction_survives_a_second_evaluation_without_result(viewer):
+    viewer.plates([main_track(CLIP, 1, 0, 3, "ABX123", at=AT1)])
+    viewer.label(f"plates/{CLIP}/car/1", plate="ABC123")
+    viewer.write("plates/done.txt", [f"{CLIP}.mp4\t\t900\t{AT2}"])
+    t, = viewer.track_list()
+    assert plate(t) == "ABC123" and by(t) == "manual"
+
+
+# --- Welle B ---
+
+def way(t0, t1, x, speed=0, w=.1, y=.1, h=.1):
+    """Bahn mit 2 Bildern/s: Box ab x, je Sekunde um speed weiter."""
+    return [[i / 2, x + speed * (i / 2 - t0), y, x + speed * (i / 2 - t0) + w, y + h] for i in range(int(t0 * 2), int(t1 * 2) + 1)]
+
+
+def test_plate_of_a_passing_car_stays_with_it(viewer):
+    """Befund 10: geparktes Auto im Sub-Stream, das vorbeifahrende nur im Main-Stream erkannt."""
+    viewer.events([track(CLIP, "car", 1, 0, 60, path=0.0, max_area=.02)])
+    viewer.plates([main_track(CLIP, 5, 20, 23, "DDD444", max_area=.35)])                  # alte Zeile ohne Ort
+    assert [(t["area"], plate(t)) for t in viewer.track_list()] == [(.02, None), (.35, "DDD444")]
+    # Ähnlich groß, aber woanders
+    viewer.events([track(CLIP, "car", 1, 0, 60, path=0.0, traj=way(0, 60, .8))])
+    viewer.plates([main_track(CLIP, 5, 20, 23, "DDD444", traj=way(20, 23, .0, .25, y=.4))])
+    assert [plate(t) for t in viewer.track_list()] == [None, "DDD444"]
+
+
+def test_plate_of_a_car_that_passes_in_front(viewer):
+    viewer.events([track(CLIP, "car", 1, 0, 60, path=0.0, traj=way(0, 60, .5)), track(CLIP, "car", 2, 20, 23, traj=way(20, 23, .0, .3))])
+    viewer.plates([main_track(CLIP, 5, 18, 21, "DDD444", traj=way(18, 21, .0, .3))])      # Uhr des Main-Clips 2 s daneben
+    assert {k[-5:]: plate(t) for k, t in viewer.tracks().items()} == {"car/1": None, "car/2": "DDD444"}
+
+
+def test_broken_bytes_do_not_stop_the_viewer(viewer):
+    """Befund 20"""
+    viewer.events([track(CLIP, "person", 1, 0, 5)])
+    viewer.plates([main_track(CLIP, 5, 0, 5, "DDD444")])
+    viewer.done_v2(REL + "\tperson")
+    for f in ("garage2/events.jsonl", "plates/tracks.jsonl", "garage2/done_v2.txt", "garage2/done.txt", "plates/done.txt"):
+        with open(viewer.det / f, "ab") as fh:
+            fh.write(b'\xff\xfe{"a": \x80\n[1]\n')
+    (viewer.root / "status").mkdir()
+    (viewer.root / "status/garage2_sub.json").write_bytes(b"\xff{")
+    assert len(viewer.track_list()) == 2 and viewer.client.get("/api/status").status_code == 200
+
+
+def rules(viewer):
+    with viewer.m.db() as con:
+        return [r["id"] for r in con.execute("SELECT id FROM rules")]
+
+
+def test_double_click_makes_one_rule(viewer):
+    """Befund 24"""
+    viewer.events([track(CLIP, "car", 1, 0, 5, path=0.0, box=[.1, .1, .2, .2])])
+    key = f"garage2/{CLIP}/car/1"
+    for _ in range(2):
+        assert viewer.client.post("/api/rule", json={"key": key}).status_code == 200
+    rule, = rules(viewer)
+    assert by(viewer.tracks()[key]) == "rule"
+    with viewer.m.db() as con:      # Doppelte aus früheren Versionen; eine Regel an anderer Stelle bleibt
+        con.execute("INSERT INTO rules (camera, cls, x0, y0, x1, y1, created) SELECT camera, cls, x0, y0, x1, y1, created FROM rules")
+        con.execute("INSERT INTO rules (camera, cls, x0, y0, x1, y1, created) SELECT camera, cls, .8, y0, .9, y1, created FROM rules")
+    viewer.client.delete(f"/api/rule/{rule}")
+    assert by(viewer.tracks()[key]) is None and len(rules(viewer)) == 2
+
+
+def test_headers_against_embedding(viewer, monkeypatch):
+    """Befund 17"""
+    import mimetypes
+    viewer.events([])
+    image(viewer, "garage2/crops/x.jpg")
+    for url in ("/", "/api/events", "/static/app.js", "/static/app.css", "/crops/garage2/x.jpg", "/gibtsnicht"):
+        h = viewer.client.get(url).headers
+        assert (h.get("X-Frame-Options"), h.get("X-Content-Type-Options")) == ("DENY", "nosniff"), url
+    # Mancher Windows-PC führt .js in der Registry als text/plain, mit nosniff liefe das Skript nicht
+    monkeypatch.setitem(mimetypes._db.types_map[True], ".js", "text/plain")
+    from conftest import load
+    c = load("viewer_again", "viewer.py").app.test_client()
+    assert c.get("/static/app.js").mimetype == "text/javascript"
+
+
+def test_new_token_needs_a_restart(viewer, monkeypatch, capsys):
+    """Befund 16"""
+    start_viewer(viewer, monkeypatch, "--new-token")
+    assert "nicht neu gestartet" in capsys.readouterr().out
+
+
+def test_movement_in_the_main_stream_is_unknown(viewer):
+    """Befund 29"""
+    viewer.plates([main_track(CLIP, 1, 0, 5), main_track(CLIP, 2, 10, 15, path=.4, box=[.1, .1, .2, .2]),
+                   main_track(CLIP, 3, 20, 25, path=.01, box=[.1, .1, .2, .2])])
+    assert [(t["path"], t["moving"]) for t in viewer.track_list()] == [(None, None), (.4, True), (.01, False)]
+    codes = [viewer.client.post("/api/rule", json={"key": f"plates/{CLIP}/car/{i}"}).status_code for i in (1, 2, 3)]
+    assert codes == [400, 400, 200]
+
+
+def test_image_address_changes_with_the_evaluation(viewer):
+    viewer.events([track(CLIP, "person", 1, 0, 5, crop="a.jpg", at=AT1)])
+    image(viewer, "garage2/crops/a.jpg")
+    first = viewer.track_list()[0]["crop"]
+    viewer.events([track(CLIP, "person", 1, 0, 5, crop="a.jpg", at=AT2)])
+    second = viewer.track_list()[0]["crop"]
+    assert first != second and viewer.client.get(second).data == b"bild"

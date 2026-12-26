@@ -58,20 +58,25 @@ Kameras werden in `config.json` definiert:
    e. Verbindung trennen (Logout)
 ```
 
+Kameras werden gleichzeitig geladen, mehrere Einträge mit derselben Adresse (Kanäle eines Rekorders) nacheinander.
+
 **Download-Ablauf im Detail:**
 
 ```
 Für jede gefundene Aufnahme:
-  ├── Wird noch aufgenommen (Ende vor weniger als 2 Minuten)? → Auslassen und melden
+  ├── Ende vor weniger als 2 Minuten? → Zuletzt laden, nach höchstens gut 2 Minuten Wartezeit;
+  │   wird dann immer noch aufgenommen: auslassen und als fehlend melden
   ├── Datei existiert bereits? → Überspringen (oder überschreiben mit --force);
   │   ist sie kleiner als auf der Kamera, wird sie neu geladen
   ├── Zielverzeichnis anlegen: <output>/<name>_<host>/<datum>/ (Sub-Stream: <name>_sub_<host>)
   ├── Datei herunterladen als: <datum>_<uhrzeit>.mp4
+  │   Bei Fehlern oder zu wenig Daten bis zu 3 Versuche. Bleibt die Datei kleiner, als die Kamera
+  │   angibt, wird sie als „unvollständig“ gemeldet und beim nächsten Lauf für diesen Tag neu geladen
   │   (weitere Aufnahme mit derselben Startsekunde bei der Zeitumstellung: <datum>_<uhrzeit>_2.mp4)
   └── Fortschritt anzeigen: [Nr/Gesamt %] [Speed, ETA] Dateiname
 ```
 
-Fällt eine Datei, ein Tag oder eine Kamera aus, läuft der Rest weiter. Was fehlt, steht am Ende der Ausgabe, der Rückgabecode ist dann 1. Reste abgebrochener Downloads (`.part`) werden beim nächsten Lauf gelöscht, wenn sie älter als ein Tag sind.
+Fällt eine Datei, ein Tag oder eine Kamera aus, läuft der Rest weiter. Was fehlt, steht am Ende der Ausgabe, der Rückgabecode ist dann 1 (auch nach einem Abbruch mit `Ctrl+C`). Reste abgebrochener Downloads (`.part`) werden beim nächsten Lauf gelöscht, wenn sie älter als ein Tag sind.
 
 **Listing-Verhalten:**
 - Mehr als 100 Aufnahmen → Tagesstatistik (Anzahl, Dauer, Größe pro Tag)
@@ -131,7 +136,7 @@ python reolink-downloader.py -d 2026-03-07 --force
 
 ### Abbrechen
 
-`Ctrl+C` beendet Auflisten und Download nach der aktuellen Abfrage bzw. Datei sauber, ein zweites `Ctrl+C` sofort.
+`Ctrl+C` beendet Auflisten und Download nach der aktuellen Abfrage bzw. Datei sauber, ein zweites `Ctrl+C` sofort. Der Rückgabecode ist dann 1.
 
 ## Dateistruktur der Downloads
 
@@ -167,17 +172,24 @@ python cleanup.py --older-than 90 --what videos,events --delete
 | `--older-than TAGE` | Pflicht: nur Aufnahmen, die älter sind (nach dem Datum im Dateinamen) |
 | `--what LISTE` | Pflicht: `videos` (Clips), `events` (Bildausschnitte und Erkennungen), `plates` (Kennzeichenbilder und Lesungen), `labels` (Korrekturen von Hand, nicht wiederherstellbar) |
 | `--delete` | wirklich löschen; ohne diesen Schalter ist es ein Probelauf |
+| `--allow-empty` | auch löschen, wenn von einer Kamera dann nichts übrig bleibt |
 
-Gelöscht werden nur Dateien nach dem eigenen Namensschema im `output_dir`, Verknüpfungen werden nicht verfolgt. `detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
+Gelöscht werden nur Dateien nach dem eigenen Namensschema im `output_dir` und nur von Kameras aus `config.json`, Verknüpfungen werden nicht verfolgt. Im Zweifel bleibt etwas liegen; es steht dann unter „NICHT gelöscht, bitte prüfen“, und der Rückgabecode ist 1:
+
+- **Alles wäre alt:** Ist auch die neueste Aufnahme einer Kamera älter als die Frist, geht vielleicht die Uhr des PCs vor, oder die Kamera war lange aus. Uhr prüfen, dann mit `--allow-empty` wiederholen.
+- **Ordner fehlt, ist leer oder eine Verknüpfung:** Die Clips gelten weiter als bearbeitet, sonst würden sie nach dem Wiederverbinden der Platte neu ausgewertet.
+- **Frühere Kameras oder Adressen:** Die Kamera mit altem Namen und alter Adresse zusätzlich in `config.json` eintragen und den Aufruf wiederholen, oder die Dateien von Hand löschen.
+
+**Von Hand bestätigte oder korrigierte Clips werden mitgelöscht.** Probelauf und Löschen nennen ihre Zahl; die Korrekturen selbst verschwinden nur mit `labels`. `detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
 
 ## Tests
 
 ```bash
-pip install pytest flask numpy opencv-python-headless
+pip install pytest flask numpy opencv-python-headless playwright
 python -m pytest tests
 ```
 
-Die Tests laufen ohne Kamera, Netz, Passwortspeicher und Modelle. Einige brauchen ffmpeg und werden sonst übersprungen.
+Die Tests laufen ohne Kamera, Netz, Passwortspeicher und Modelle. Einige brauchen ffmpeg, die der Oberfläche (`test_ui.py`) playwright und Chromium (unter `c:\localapps\chromium`, Pfad in `CHROMIUM_EXE` oder per `playwright install chromium`); fehlt das, werden sie übersprungen.
 
 ## Abhängigkeiten
 
@@ -315,12 +327,12 @@ python camsettings.py --camera garage2
 | `detect.py` | `--camera` oder Ordner/Dateien + `--out`, `--classes` (Komma-Liste aus `person`, `bike` = Fahrrad/Motorrad, `vehicle` = Auto/Bus/LKW, oder `all`), `--redo-persons` (bearbeitete Clips mit Personen neu auswerten, Fortschritt in `done_v2.txt`), `--fps` (2), `--from`, `--to`, `--watch SEK` |
 | `plates_scan.py` | `--camera` oder Ordner/Dateien + `--out`, `--from`, `--to`, `--fps` (2), `--min-plate-area` (0.008), `--keep-area` (0.02) |
 
-Alle Schritte sind fortsetzbar (`done.txt` bzw. vorhandene Dateien werden übersprungen).
+Alle Schritte sind fortsetzbar (`done.txt` bzw. vorhandene Dateien werden übersprungen). Wird ein Clip später mit anderer Größe neu geladen, werten ihn `detect.py` und `plates_scan.py` noch einmal aus; der Viewer zeigt dann nur das neue Ergebnis. Bei Einträgen aus älteren Versionen ist die Größe nicht bekannt, sie gelten weiter als erledigt.
 
-- `fetch_clips.py` lädt weiter, wenn ein Tag oder Clip scheitert, nennt am Ende, was fehlt, und endet dann mit Rückgabecode 1. Es hört auf, bevor der Datenträger voll ist (200 MB Reserve).
-- Defekte oder unvollständige Clips meldet `detect.py` bzw. `plates_scan.py` als `FEHLER`; sie bleiben offen und werden nach erneutem Laden oder beim nächsten Start wieder versucht.
+- `fetch_clips.py` lädt weiter, wenn ein Tag oder Clip scheitert, nennt am Ende, was fehlt, und endet dann (ebenso nach `Ctrl+C`) mit Rückgabecode 1. Auf Clips, die gerade erst enden, wartet es wie der Downloader. Je Kamera und Stream läuft es nur einmal. Es hört auf, bevor der Datenträger voll ist (200 MB Reserve).
+- Defekte oder unvollständige Clips meldet `detect.py` bzw. `plates_scan.py` als `FEHLER`; sie bleiben offen und werden nach erneutem Laden oder beim nächsten Start wieder versucht. Fehlt der Eingabeordner, melden sie das (Rückgabecode 1). Bei voller Platte bricht der Durchlauf ab; mit `--watch` geht es danach weiter.
 - Je Ausgabeordner läuft nur eine Erkennung (Sperrdatei `.detect.lock`, `.plates.lock`). `--redo-persons` darf neben `--watch` laufen.
-- `--redo-persons` ersetzt nur die Klassen aus `--classes`; frühere Erkennungen anderer Klassen bleiben im Viewer.
+- `--redo-persons` ersetzt nur die Klassen aus `--classes`; frühere Erkennungen anderer Klassen bleiben im Viewer. Ein späterer Lauf mit weiteren Klassen wertet dieselben Clips erneut aus.
 - `detect.py` schreibt seine Meldungen zusätzlich nach `<ausgabeordner>/detect.log`; daran erkennt der Viewer, ob die Erkennung läuft.
 - `plates_scan.py --camera` funktioniert mit mehreren Kameras: die Kamera steht in jeder Zeile und in `done.txt`. Alte `done.txt`-Einträge ohne Kamera gelten für alle Kameras.
 
@@ -337,6 +349,7 @@ Kleine Web-App (Flask) zum Durchsehen der erkannten **Personen**, **Räder** und
 - Personenzahl auf den Karten: `2` = zwei Spuren, gleichzeitig im Bild; `1–3` = höchstens eine gleichzeitig, aber drei Spuren (eine Person bekommt nach Verdeckung oft eine neue Spur)
 - Nachklassifikation im Detail: Klasse korrigieren (Person, Fahrrad, Auto, LKW/Transporter, Bus, Motorrad, Tier, Fehlalarm), bestätigen, Fahrzeug aus der Watchlist zuordnen oder Kennzeichen von Hand eintragen (danach per Suche auffindbar). Tasten: `B` bestätigen, `F` Fehlalarm, `P` Person, `R` Fahrrad, `A` Auto, `L` LKW, `T` Tier. Für stehende Fehlalarme (z. B. Gartenstuhl als „Person“) gibt es eine Regel „alle stehenden Erkennungen dieser Klasse an dieser Stelle“. Filter „Prüfung“: Alle / Offen / Geprüft / Fehlalarme
 - Unsichere Erkennungen (Prüfstufe mit YOLO11m nicht bestätigt, sehr schwache oder sehr kurze Spuren) sind ausgeblendet und unter „Fehlalarme“ mit Badge „unsicher“ zu sehen; nachgeprüfte Spuren tragen „geprüft“
+- Lässt sich eine Korrektur nicht speichern, bleibt ein Hinweis mit Link zum Ereignis stehen, auch nach dem Weiterblättern. In der Fahrzeugliste speichert die Tastatur erst mit `Enter` oder beim Verlassen
 - Korrekturen liegen in `downloads/detections/labels.db` (SQLite); die Erkennungsdateien bleiben unverändert
 - Responsiv (Handy: Detail als Vollbild), Zustand im URL-Hash (Zurück-Taste, Lesezeichen), Aktualisierung alle 60 s
 - Download-Fortschritt: Karte je laufendem `fetch_clips.py` (geladen/erkannt, MB/s, Restzeit, aktueller Clip, Erkennung aktiv?, fehlgeschlagene Clips und Tage) und je Tag in der Tagesübersicht; Tage ohne Ereignisse erscheinen ebenfalls (Zeitverlauf lückenlos)
@@ -355,7 +368,7 @@ python viewer.py --host 0.0.0.0       # im LAN erreichbar (z. B. Handy), Zugriff
 |---|---|
 | `--port` | Port (Standard 8765) |
 | `--host` | Adresse (Standard 127.0.0.1; bei anderer Adresse ist ein Token nötig. Es wird einmal erzeugt, in der Windows-Anmeldeinformationsverwaltung gespeichert und bleibt über Neustarts gleich; der Link steht in der Startausgabe, z. B. `http://keller:8765/?token=…`, danach merkt sich der Browser es 30 Tage per Cookie) |
-| `--new-token` | neues Token erzeugen (alte Links/Cookies werden ungültig); wirkt auch ohne `--host` |
+| `--new-token` | neues Token erzeugen (alte Links/Cookies werden ungültig, bei einem schon laufenden Viewer erst nach dessen Neustart); wirkt auch ohne `--host` |
 | `--det-dir` | Ordner mit den Erkennungsdaten (Standard `<output_dir>/detections`) |
 | `--plates-camera` | Kamera, zu der Zeilen ohne Kameraangabe in `plates/tracks.jsonl` gehören (Standard `garage2`) |
 
@@ -380,10 +393,19 @@ downloads/detections/
 ├── <kamera>/events.jsonl     # eine Zeile je Track: cls, video ("<datum>/<datei>.mp4"), t_first, t_last,
 │                             # best_t, max_area, path, max_conf, ir, box, crop
 ├── <kamera>/crops/*.jpg
-└── plates/tracks.jsonl       # Kennzeichen-Lesungen (Main-Stream): video, reads[{t,text,conf,png}], veh_jpg, color
+└── plates/tracks.jsonl       # Kennzeichen-Lesungen (Main-Stream): video, reads[{t,text,conf,png}], veh_jpg, color,
+    │                         # box, traj, path (fehlen in älteren Zeilen: Bewegung „unbekannt“)
     plates/veh/*.jpg, plates/plates/*.png
 ```
 
-`done_v2.txt` enthält je Zeile den Clip und, durch Tabulator getrennt, die neu ausgewerteten Klassen. Fehlt diese Angabe (ältere Einträge), gelten nur Klassen als ersetzt, zu denen es neue Zeilen gibt; alte Personen ohne neue Entsprechung erscheinen als „unsicher“.
+In den `done`-Dateien stehen je Zeile, durch Tabulator getrennt (ältere Einträge haben weniger Felder):
+
+| Datei | Felder |
+|---|---|
+| `<kamera>/done.txt` | Clip, Dateigröße |
+| `<kamera>/done_v2.txt` | Clip, ausgewertete Klassen, Zeitpunkt |
+| `plates/done.txt` | Clip, Kamera, Dateigröße, Zeitpunkt |
+
+Der Zeitpunkt steht als `at` auch in den Zeilen dieser Auswertung; Zeilen mit einem anderen sind durch eine neuere ersetzt. Fehlen in `done_v2.txt` die Klassen (ältere Einträge), gelten nur Klassen als ersetzt, zu denen es neue Zeilen gibt; alte Personen ohne neue Entsprechung erscheinen als „unsicher“.
 
 Videos werden aus der Download-Ablage abgespielt, bevorzugt der Sub-Stream (`<name>_sub_<host>`, H.264). Main-Stream-Clips (H.265, 12 MP) kann der Browser meist nicht abspielen; dann wird ein Download-Link angezeigt.

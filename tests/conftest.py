@@ -8,7 +8,7 @@ import json
 import os
 import sys
 import types
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -61,11 +61,12 @@ def load(name, file):
 class Vod:
     """Aufnahme auf der Kamera-Attrappe."""
 
-    def __init__(self, start, data=b"abc", name=None, seconds=10, end=None):
+    def __init__(self, start, data=b"abc", name=None, seconds=10, end=None, size=None):
         self.start_time, self.end_time = start, end or start + timedelta(seconds=seconds)
         self.duration = timedelta(seconds=seconds)
         self.data = data if isinstance(data, list) else [data]     # Blöcke oder Fehler
-        self.size = sum(len(x) for x in self.data if isinstance(x, bytes))
+        # Angabe der Kamera; darf von dem abweichen, was sie liefert
+        self.size = sum(len(x) for x in self.data if isinstance(x, bytes)) if size is None else size
         self.file_name = name or f"Rec_{start:%Y%m%d_%H%M%S}"
 
 
@@ -139,6 +140,28 @@ def camera(monkeypatch):
 
 
 @pytest.fixture
+def clock(camera, monkeypatch):
+    """clock(modul, zeit): Uhr stellen; asyncio.sleep lässt sie weiterlaufen. Gibt eine Abfrage der Uhr zurück."""
+    def start(module, at):
+        import clip_common
+        time = [at]
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return time[0].astimezone(tz) if tz else time[0]
+
+        async def sleep(seconds, *a):
+            time[0] += timedelta(seconds=seconds)
+            await REAL_SLEEP(0)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        for m in (clip_common, module):
+            monkeypatch.setattr(m, "datetime", Clock)
+        return lambda: time[0]
+    return start
+
+
+@pytest.fixture
 def downloader(camera):
     m = load("reolink_downloader_under_test", "reolink-downloader.py")
     m.Host = camera.host
@@ -184,6 +207,7 @@ class Viewer:
         self.client = module.app.test_client()
 
     def write(self, rel, rows, mode="w"):
+        (self.det / rel).parent.mkdir(parents=True, exist_ok=True)
         with open(self.det / rel, mode, encoding="utf-8") as f:
             f.write("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows))
         self.m._cache["key"] = None

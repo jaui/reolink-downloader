@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Standalone Windows CLI scripts (no package, no linter configured; tests in `tests/`, run `python -m pytest tests`, no camera/network/models needed):
+Standalone Windows CLI scripts (no package, no linter configured; tests in `tests/`, run `python -m pytest tests`, no camera/network/models needed; `test_ui.py` drives `static/app.js` in Chromium via playwright and is skipped without them):
 
 - `reolink-downloader.py` — lists/downloads recordings from Reolink cameras via the local API (`reolink-aio`).
 - `timelapse.py` — builds a timelapse MP4 from the downloaded motion-triggered clips using an external ffmpeg binary. Standard library only.
 - Detection pipeline: `fetch_clips.py` (per-camera/stream range download) → `detect.py` (stage 1, persons/bikes/vehicles on sub-stream) → `fetch_clips.py --stream main --from-events` → `plates_scan.py` (stage 2, plates on main stream) → `viewer.py` (Flask web UI). `camsettings.py` dumps camera image/night settings (read-only).
-- `clip_common.py` — shared stdlib-only helpers (camera listing with retry/split, clip naming, JSONL/done files, folder locks, ffmpeg decoding, image writing).
-- `cleanup.py` — manual retention command. Dry run unless `--delete`; no default period; never called by other scripts.
+- `clip_common.py` — shared stdlib-only helpers (config reading, camera listing with retry/split, clip download with size check, clip naming, JSONL/done files, folder locks, ffmpeg decoding, image writing).
+- `cleanup.py` — manual retention command. Dry run unless `--delete`; no default period; never called by other scripts. When in doubt it keeps data, lists it and exits 1 (missing/linked folders, cameras not in the config, nothing newer than the cutoff → `--allow-empty`). Dry run and `--delete` must take the same decisions.
 
 The README and all user-facing output in `reolink-downloader.py` are in **German**; `timelapse.py` output/comments are in English. The newer scripts use German output/help. Keep each file's existing language when editing.
 
@@ -36,9 +36,9 @@ Running the downloader requires reachable cameras listed in `config.json` and a 
 - Date range resolution in `main_async`: `-d` → one day; `--from/--to` → range; `-l` without date → last 90 days; otherwise yesterday.
 - Queries are split per day via `_day_ranges` because the Reolink API caps results at ~200 per `request_vod_files` call; `clip_common.list_vods` halves a day further when a reply has ≥ `VOD_LIMIT` results.
 - Failures of a file, day or camera are collected in `problems`, printed at the end, exit code 1.
-- Downloads run **in parallel across cameras** (`asyncio.gather`), sequentially within a camera. Listing runs cameras sequentially.
+- Downloads run **in parallel across devices** (`asyncio.gather`), sequentially within one address (camera or NVR channels). Listing runs cameras sequentially.
 - Ctrl+C sets the module-level `_shutdown` flag; loops check it so the current file finishes cleanly.
-- Output layout: `<output>/<cam_name>_<host_ip>/<YYYY-MM-DD>/<YYYY-MM-DD>_<HH-MM-SS>.mp4`. Sub stream: `<cam_name>_sub_<host_ip>`. Existing files are skipped unless `--force` or smaller than on the camera; clips still being recorded are left out. A second clip with the same start second (DST change) gets the suffix `_2`.
+- Output layout: `<output>/<cam_name>_<host_ip>/<YYYY-MM-DD>/<YYYY-MM-DD>_<HH-MM-SS>.mp4`. Sub stream: `<cam_name>_sub_<host_ip>`. Existing files are skipped unless `--force` or smaller than on the camera; clips that just ended are loaded last after a short wait (`late_clips_last`), clips still being recorded count as a problem. Short transfers raise `ClipIncomplete` (`download_clip`). A second clip with the same start second (DST change) gets the suffix `_2`.
 
 ### timelapse.py
 - **Coupled to the downloader's output layout**: relies on `YYYY-MM-DD` folders and the `YYYY-MM-DD_HH-MM-SS.mp4` filename (`FILENAME_RE`) to derive each clip's start timestamp without probing. The camera label for the output filename is the camera folder name without the trailing IP.
@@ -51,14 +51,14 @@ Running the downloader requires reachable cameras listed in `config.json` and a 
 ### viewer.py
 - Flask app (`requirements-viewer.txt`), templates in `templates/`, vanilla JS/CSS in `static/` (no build step). German UI.
 - Reads detection output from `<output_dir>/detections/<camera>/events.jsonl` + `plates/tracks.jsonl`, rebuilt on mtime change; one event per clip, filtering is client-side.
-- Plate tracks (main stream) are matched to sub-stream clips by time (±10 s, filenames differ by ~2 s) and to vehicles by overlap (`assign_main_tracks`); unmatched tracks/clips become their own entries/events. Rows carry `camera` (older ones without belong to `--plates-camera`).
-- Videos served via `send_from_directory` (Range/206 + traversal protection); camera folders derived from `config.json`.
+- Plate tracks (main stream) are matched to sub-stream clips by time (±10 s, filenames differ by ~2 s) and to vehicles by overlap in time and place (`assign_main_tracks`; rows without `traj` by size ratio); unmatched tracks/clips become their own entries/events. Rows carry `camera` (older ones without belong to `--plates-camera`).
+- Videos served via `send_from_directory` (Range/206 + traversal protection); camera folders derived from `config.json`. Names from the URL are compared with existing subfolders/configured cameras **before** any file system access (absolute and UNC paths); image routes serve only jpg/png.
 - Manual corrections (class, false positive, vehicle, plate) and static false-positive rules live in `<det-dir>/labels.db` (SQLite, stdlib); they are overlaid on the JSONL data in `apply_labels` (keyed by `track_key` = `<camera|plates[@camera]>/<clip>/<cls>/<track>`; suffix `@v1` = track replaced by a re-evaluation that reused its number). `resolve_labels` carries corrections of replaced/merged tracks over to the visible track; if that isn't possible, the old track stays visible, so no correction gets lost. `/api/label` changes only the fields sent. Detection outputs stay append-only JSONL. Writes are JSON-only POSTs (blocks form CSRF); `/api/events` is gzip-compressed.
 - UI drilldown position is the hash key `at` (`all` | `YYYY` | `YYYY-MM` | `YYYY-MM-DD` | `YYYY-MM-DDTHH`; empty = today).
 - `watchlist.json` (gitignored) maps plates to labels. Non-localhost `--host` enables an access token, persisted in keyring (`reolink-downloader` / `viewer-token`, renew with `--new-token`). Without a token only local Host headers are accepted (DNS rebinding).
 
 ### Detection pipeline
-- Folder layout: sub stream in `<output_dir>/<name>_sub_<host>/`, main in `<name>_<host>/` (same as the downloader); results in `<output_dir>/detections/<camera>/` (stage 1) and `detections/plates/` (stage 2). All resumable via `done.txt`.
+- Folder layout: sub stream in `<output_dir>/<name>_sub_<host>/`, main in `<name>_<host>/` (same as the downloader); results in `<output_dir>/detections/<camera>/` (stage 1) and `detections/plates/` (stage 2). All resumable via `done.txt` (fields: see `clip_common.read_done`; older lines have fewer). It stores the clip size, a changed size means re-evaluation; `at` links rows to their evaluation, the viewer ignores rows of earlier ones. `append_lines` holds a short lock (`.append.lock`) because appending isn't atomic on Windows.
 - Cameras serve only **one download at a time** (HTTP 503 otherwise) at ~0.8 MB/s; different cameras can run in parallel. `fetch_clips.py` writes `.part` files and skips clips still being recorded.
 - `fetch_clips.py` lists all days first, then downloads; progress goes to `<output_dir>/status/<camera>_<stream>.json` (atomic replace, heartbeat every ~2 s). `viewer.py` `/api/status` adds per-day detection counts from `done.txt` and marks jobs "steht" when the heartbeat is older than 90 s.
 - Main and sub filenames for the same clip differ by ~2 s → always match by time with ±10 s tolerance.

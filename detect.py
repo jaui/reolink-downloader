@@ -32,14 +32,15 @@ import math
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 from ultralytics import YOLO
 
-from clip_common import (ClipError, append_lines, find_clips, lock_folder, probe_video, raw_frames, read_done,
-                         read_jsonl, save_image)
+from clip_common import (ClipError, append_lines, center_path, disk_full, done_size, find_clips, lock_folder,
+                         missing_inputs, probe_video, raw_frames, read_config, read_done, read_jsonl, save_image)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = SCRIPT_DIR / "config.json"
@@ -58,6 +59,7 @@ MERGE_GAP_S = 4.0           # max. Lücke zwischen Ende der einen und Anfang der
 MERGE_DIST = 1.0            # max. Abstand der Boxmitten, relativ zur Boxdiagonale
 MERGE_DIST_STILL = 0.4      # dito, wenn eine der Spuren steht (sonst würden Nachbarautos verbunden)
 STILL_S, STILL_MOVE = 1.0, 0.15      # steht = so lange zu sehen und höchstens so weit bewegt (rel. zur Diagonale)
+STILL_SPEED = 0.3           # kürzere Bruchstücke: steht, wenn langsamer als dieser Anteil des Tempos, das der Sprung verlangt
 MERGE_SIZE_RATIO = 3.0      # max. Flächenverhältnis der Anschluss-Boxen
 
 # Prüfstufe (kalibriert 2026-11-20 an 142 Rad- und 92 Personen-Kandidaten, Sichtprüfung):
@@ -84,8 +86,7 @@ def parse_classes(spec: str) -> list[int]:
 
 
 def load_config() -> dict:
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        return json.load(f)
+    return read_config(CONFIG_FILE)
 
 
 def camera_paths(name: str) -> tuple[Path, Path]:
@@ -119,20 +120,6 @@ def iou(a, b) -> float:
     return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i + 1e-9)
 
 
-def center_path(traj: list, seams: tuple | list = ()) -> float:
-    """Bewegung = größte Entfernung der Boxmitte vom Startpunkt (normiert, |dx| + |dy|).
-
-    seams: Stellen in traj, an denen Bruchstücke verbunden wurden; der Sprung dort zählt nicht."""
-    pts = [((p[1] + p[3]) / 2, (p[2] + p[4]) / 2) for p in traj]
-    ox, oy = pts[0]             # wandert an jeder Nahtstelle um den Sprung mit
-    best = 0.0
-    for i, (x, y) in enumerate(pts):
-        if i in seams:
-            ox, oy = ox + x - pts[i - 1][0], oy + y - pts[i - 1][1]
-        best = max(best, abs(x - ox) + abs(y - oy))
-    return best
-
-
 def is_still(traj: list, W: int, H: int) -> bool:
     """Steht das Objekt nachweislich? Zu kurze Bruchstücke gelten als unbekannt (False)."""
     if traj[-1][0] - traj[0][0] < STILL_S:
@@ -144,7 +131,20 @@ def is_still(traj: list, W: int, H: int) -> bool:
 
 
 def either_still(a: dict, b: dict, W: int, H: int) -> bool:
-    return is_still(a["traj"][a.get("seg", 0):], W, H) or is_still(b["traj"], W, H)
+    """Steht eine der Spuren? Sind beide kürzer als STILL_S, entscheidet ihr eigenes Tempo: ein fahrendes Auto
+    bewegt sich schon im Bruchstück etwa so schnell, wie es für den Sprung zum nächsten nötig wäre."""
+    parts = a["traj"][a.get("seg", 0):], b["traj"]
+    if any(p[-1][0] - p[0][0] >= STILL_S for p in parts):
+        return any(is_still(p, W, H) for p in parts)
+
+    def speed(p, q) -> float:       # Zeiten sind auf 0,1 s gerundet, bei hohem --fps können sie gleich sein
+        way = math.hypot((q[1] + q[3] - p[1] - p[3]) / 2 * W, (q[2] + q[4] - p[2] - p[4]) / 2 * H)
+        return way / max(q[0] - p[0], 0.1)
+    own = [speed(p[0], p[-1]) for p in parts if p[-1][0] > p[0][0]]
+    last, first = parts[0][-1], parts[1][0]
+    if not own:                     # nur Einzelbilder
+        return first[0] - last[0] > STILL_S
+    return max(own) < STILL_SPEED * speed(last, first)
 
 
 def can_join(a: dict, b: dict, W: int, H: int) -> float | None:
@@ -211,7 +211,9 @@ def needs_verify(tr: dict) -> bool:
     return tr["cls"] in VERIFY_ALWAYS or tr["max_conf"] < VERIFY_BELOW.get(tr["cls"], 0)
 
 
-def process(video: Path, out: Path, classes: list[int], fps: float, model: Path, verifier: Verifier) -> tuple[int, int]:
+def process(video: Path, out: Path, classes: list[int], fps: float, model: Path,
+            verifier: Verifier) -> tuple[int, int, str]:
+    """Clip auswerten; gibt (Bilder, Spuren, Zeitpunkt der Auswertung) zurück."""
     W, H, duration = probe_video(video)
     yolo = YOLO(str(model))   # neue Instanz je Clip = Tracker zurückgesetzt
     tracks, i = {}, 0
@@ -245,7 +247,7 @@ def process(video: Path, out: Path, classes: list[int], fps: float, model: Path,
                           box=[x1 / W, y1 / H, x2 / W, y2 / H], ctx=ctx, ctx_box=ctx_box)
 
     key = f"{video.parent.name}/{video.name}"
-    lines = []
+    kept = []
     for tr in merge_tracks(tracks, W, H):
         if tr["max_area"] < KEEP[tr["cls"]] or tr["n"] < 2:
             continue
@@ -260,12 +262,14 @@ def process(video: Path, out: Path, classes: list[int], fps: float, model: Path,
         save_image(out / "crops" / crop, best)
         tr.update(v=FORMAT, video=key, crop=crop, max_area=round(tr["max_area"], 4),
                   path=round(center_path(tr["traj"], seams), 3), max_conf=round(tr["max_conf"], 2),
-                  conf_track=round(sum(confs) / len(confs), 2), W=W, H=H,
-                  at=time.strftime("%Y-%m-%dT%H:%M:%S"))
-        lines.append(json.dumps(tr))
+                  conf_track=round(sum(confs) / len(confs), 2), W=W, H=H)
+        kept.append(tr)
+    # Alle Zeilen einer Auswertung tragen denselben Zeitpunkt, er steht auch in done_v2.txt. Der Viewer
+    # erkennt daran, welche Zeilen eine spätere Auswertung desselben Clips ersetzt hat.
+    at = datetime.now().isoformat(timespec="milliseconds")
     # Erst wenn alles berechnet ist, in einem Schritt anhängen: ein Abbruch hinterlässt keine halben Clips
-    append_lines(out / "events.jsonl", lines)
-    return i, len(lines)
+    append_lines(out / "events.jsonl", [json.dumps({**tr, "at": at}) for tr in kept])
+    return i, len(kept), at
 
 
 def group_names(classes: list[int]) -> str:
@@ -291,7 +295,10 @@ def open_log(path: Path) -> None:
 
 
 def log(text: str) -> None:
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass                # in eine Datei umgeleitet, Platte voll
     if _log_file:
         try:
             with open(_log_file, "a", encoding="utf-8") as fh:
@@ -304,40 +311,51 @@ _bad_clips: dict = {}       # defekte Clips dieses Laufs -> (Größe, Änderungs
 
 
 def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
-    done = read_done(out / "done.txt")
-    done_v2 = read_done(out / "done_v2.txt")
+    done = {f[0]: done_size(f, 1) for f in read_done(out / "done.txt")}      # Größe None: alter Eintrag ohne Angabe
     if args.redo_persons:
-        # Neu im Format v2: schon bearbeitete Clips mit Personen (Radfahrer sind auch Personen)
+        # Neu im Format v2: schon bearbeitete Clips mit Personen (Radfahrer sind auch Personen), soweit sie nicht
+        # schon für alle gewünschten Klassen neu ausgewertet sind
+        wanted, covered = set(group_names(args.classes).split(",")), {}
+        for f in read_done(out / "done_v2.txt"):
+            covered.setdefault(f[0], set()).update(f[1].split(",") if len(f) > 1 else ())
         with_person = set()
         if (out / "events.jsonl").exists():
             with_person = {r.get("video") for r in read_jsonl(out / "events.jsonl") if r.get("cls") == "person"}
-        todo = lambda key: key in done and key in with_person and key not in done_v2   # noqa: E731
+        # Ältere Einträge ohne Klassen gelten als erledigt, sonst liefe ein langer Lauf noch einmal
+        unknown = sum(key in with_person and not covered[key] for key in covered)
+        if unknown:
+            log(f"Hinweis: {unknown} Clip(s) bleiben ausgelassen, weil done_v2.txt ihre Klassen nicht nennt")
+        todo = lambda key, size: (key in done and key in with_person   # noqa: E731
+                                  and (key not in covered or bool(covered[key]) and not wanted <= covered[key]))
     else:
-        todo = lambda key: key not in done   # noqa: E731
+        # Andere Größe als bei der Auswertung: der Clip war damals unvollständig und wurde neu geladen
+        todo = lambda key, size: key not in done or done[key] not in (None, size)   # noqa: E731
     n = 0
     for video in find_clips(inputs, args.date_from, args.date_to):
         key = f"{video.parent.name}/{video.name}"
-        if not todo(key):
-            continue
         try:
             stat = video.stat()
         except OSError:
             continue        # inzwischen gelöscht
+        if not todo(key, stat.st_size):
+            continue
         state = (stat.st_size, stat.st_mtime_ns)
         if _bad_clips.get(key) == state:
             continue        # defekt und seitdem unverändert: erst nach neuem Laden oder Neustart wieder
         t0 = time.time()
         try:
-            frames, kept = process(video, out, args.classes, args.fps, args.models / "yolo11n.pt", verifier)
+            frames, kept, at = process(video, out, args.classes, args.fps, args.models / "yolo11n.pt", verifier)
+            # Hinter dem Clip die ausgewerteten Klassen: der Viewer ersetzt nur deren ältere Zeilen
+            append_lines(out / "done_v2.txt", [f"{key}\t{group_names(args.classes)}\t{at}"])
+            if not args.redo_persons:
+                append_lines(out / "done.txt", [f"{key}\t{stat.st_size}"])
         except Exception as e:
             if isinstance(e, ClipError):
                 _bad_clips[key] = state
             log(f"{key}: FEHLER {type(e).__name__}: {e} - Clip bleibt offen")
+            if disk_full(e):
+                raise           # die übrigen Clips scheitern genauso
             continue
-        # Hinter dem Clip die ausgewerteten Klassen: der Viewer ersetzt nur deren ältere Zeilen
-        append_lines(out / "done_v2.txt", [f"{key}\t{group_names(args.classes)}"])
-        if key not in done:
-            append_lines(out / "done.txt", [key])
         n += 1
         log(f"{key}: {frames} Bilder, {kept} Track(s), {time.time() - t0:.1f}s")
     return n
@@ -377,11 +395,23 @@ def main():
     open_log(out / "detect.log")
     verifier = Verifier(args.models)
 
+    reported = ""
     while True:
-        n = run_pass(args, inputs, out, verifier)
+        if (missing := missing_inputs(inputs)) and missing != reported:
+            log(missing)
+        reported = missing
+        try:
+            n = run_pass(args, inputs, out, verifier)
+            text = f"Durchlauf fertig {time.strftime('%H:%M:%S')}: {n} neue Clips"
+        except OSError as e:        # Platte voll oder nicht erreichbar
+            text = f"Durchlauf abgebrochen {time.strftime('%H:%M:%S')}: {e}"
+            if not args.watch:
+                sys.exit(f"Fehler: {text}")
+        if missing and not args.watch:
+            sys.exit(1)
         if not args.watch:
             break
-        log(f"Durchlauf fertig {time.strftime('%H:%M:%S')}: {n} neue Clips")
+        log(text)
         time.sleep(args.watch)
 
 

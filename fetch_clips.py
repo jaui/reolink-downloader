@@ -29,8 +29,8 @@ from pathlib import Path
 import keyring
 from reolink_aio.api import Host
 
-from clip_common import (LIST_RETRIES, clip_files, disk_full, error_text, list_vods, read_jsonl, remove_old_parts,
-                         still_recording)
+from clip_common import (LIST_RETRIES, clip_files, disk_full, download_clip, error_text, late_clips_last, list_vods,
+                         lock_folder, read_config, read_jsonl, remove_old_parts, still_recording)
 from timelapse import parse_video_start
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -50,8 +50,7 @@ class DiskFull(Exception):
 
 
 def load_config() -> dict:
-    with open(CONFIG_FILE, encoding="utf-8") as f:
-        return json.load(f)
+    return read_config(CONFIG_FILE)
 
 
 def output_dir(config: dict) -> Path:
@@ -94,7 +93,7 @@ class Status:
                                                    "recording": 0, "failed": 0, "list_failed": 0})
 
     def summary(self) -> tuple[str, int]:
-        """Was am Ende fehlt, als Text und als Zahl der Fehler (Clips in Aufnahme sind keiner)."""
+        """Was am Ende fehlt, als Text und als Zahl."""
         days = self.data["days"]
         failed, recording = (sum(d[k] for d in days.values()) for k in ("failed", "recording"))
         lists = [date for date, d in days.items() if d["list_failed"]]
@@ -106,7 +105,7 @@ class Status:
                          + (" …" if len(lists) > 5 else ""))
         if recording:
             parts.append(f"{recording} Clip(s) noch in Aufnahme, später erneut starten")
-        return "; ".join(parts), failed + len(lists)
+        return "; ".join(parts), failed + len(lists) + recording
 
     def add_bytes(self, n: int) -> None:
         self.data["session_bytes"] += n
@@ -165,63 +164,53 @@ def check_space(folder: Path, need: int) -> None:
                        f"(Reserve {FREE_RESERVE / 1e9:.1f} GB)")
 
 
-async def load_clip(host, v, fp: Path, status: Status) -> None:
-    """Einen Clip laden. Die Verbindung wird auch bei Fehlern geschlossen: die Kamera erlaubt nur eine."""
-    tmp = fp.with_suffix(".part")
-    dl = await host.download_vod(filename=v.file_name)
-    try:
-        received = 0
-        with open(tmp, "wb") as f:
-            while chunk := await dl.stream.read(1 << 20):
-                f.write(chunk)
-                received += len(chunk)
-                status.add_bytes(len(chunk))
-                status.data["current"]["received"] = received
-                status.save()
-        tmp.replace(fp)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    finally:
-        dl.close()
-
-
 async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime, d1: datetime,
                 only: list[datetime] | None, selection: str) -> int:
-    """Lädt die Clips; gibt die Zahl der Fehler (Clips und nicht abgefragte Tage) zurück."""
+    """Lädt die Clips; gibt die Zahl der fehlenden Clips und nicht abgefragten Tage zurück."""
     password = keyring.get_password(KEYRING_SERVICE, username)
     if not password:
         sys.exit("Fehler: Kein Passwort gespeichert. Zuerst: python reolink-downloader.py --setup-password")
     sub = "_sub" if stream == "sub" else ""
     target = root / f"{cam['name']}{sub}_{cam['host']}"
+    (root / "status").mkdir(parents=True, exist_ok=True)
+    lock = lock_folder(root / "status", f"{cam['name']}_{stream}")      # gemeinsame Statusdatei und .part-Dateien
+    if lock is None:
+        sys.exit(f"Fehler: Für {cam['name']} ({stream}) läuft schon ein Download.")
     status = Status(root / "status" / f"{cam['name']}_{stream}.json",
                     {"camera": cam["name"], "stream": stream, "host": cam["host"], "selection": selection,
                      "from": f"{d0:%Y-%m-%d}", "to": f"{d1:%Y-%m-%d}"})
     status.save(force=True)
     remove_old_parts(target)
     host = Host(cam["host"], username, password, use_https=cam.get("use_https") is True, stream=stream)
+
+    async def list_day(day: datetime, retries: int = LIST_RETRIES) -> tuple[list[tuple], str | None]:
+        files, problem = await list_vods(host, cam.get("channel", 0), day, day.replace(hour=23, minute=59, second=59),
+                                         stream, retries)
+        return clip_files(sorted(files, key=lambda v: v.start_time), target), problem
+
+    def complete(v, fp: Path) -> bool:
+        return fp.exists() and fp.stat().st_size >= max(v.size or 0, 1)
+
     try:
         await host.login()
         await host.get_host_data()
 
         # 1. Alle Tage auflisten -> Gesamtumfang für die Fortschrittsanzeige
-        todo, seen, missing_days = [], set(), []
+        todo, listed, seen, missing_days = [], {}, set(), []
         day = d0
         while day <= d1 and not _shutdown:
             ds = status.day(f"{day:%Y-%m-%d}")
             files, problem = [], None
             try:
                 # Ist die Kamera schon am Vortag ausgefallen, nicht jeden weiteren Tag mehrfach versuchen
-                files, problem = await list_vods(host, cam.get("channel", 0), day,
-                                                 day.replace(hour=23, minute=59, second=59), stream,
-                                                 1 if missing_days[-1:] == [day - timedelta(days=1)] else LIST_RETRIES)
+                files, problem = await list_day(day, 1 if missing_days[-1:] == [day - timedelta(days=1)] else LIST_RETRIES)
             except Exception as e:
                 problem = f"nicht abgefragt: {error_text(e)}"
                 missing_days.append(day)
             if problem:
                 ds["list_failed"] = 1
                 print(f"  FEHLER {day:%Y-%m-%d}: {problem}", flush=True)
-            for v, fp in clip_files(sorted(files, key=lambda v: v.start_time), target):
+            for v, fp in files:
                 st = v.start_time.replace(tzinfo=None)
                 if only is not None and not any(abs((st - o).total_seconds()) <= MATCH_TOLERANCE_S for o in only):
                     continue
@@ -231,11 +220,12 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
 
                 ds["clips"] += 1
                 ds["bytes"] += v.size
-                if fp.exists() and fp.stat().st_size == v.size:
+                if complete(v, fp):
                     ds["done"] += 1
                     ds["done_bytes"] += v.size
                 else:
-                    todo.append((v, fp, ds))
+                    todo.append((v, fp))
+                    listed[v.start_time] = ds, v.size
             status.data["message"] = f"Liste {day:%Y-%m-%d}"
             status.save()
             day += timedelta(days=1)
@@ -251,40 +241,51 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
 
         # 2. Laden, älteste zuerst
         n = 0
-        for v, fp, ds in todo:
-            base = fp.stem
-            if _shutdown:
-                break
-            if still_recording(v.end_time):
-                ds["recording"] += 1
-                continue  # wird noch aufgenommen
+
+        def on_chunk(size: int, received: int) -> None:
+            status.add_bytes(size)
+            status.data["current"]["received"] = received
+            status.save()
+
+        def on_retry(e: Exception) -> None:
+            name = status.data["current"]["file"]
+            print(f"  Wiederholung {name}: {error_text(e)}", flush=True)
+            status.data["message"] = f"Wiederholung {name}: {type(e).__name__}"
+            status.save(force=True)
+
+        async def load(v, fp: Path, ds: dict) -> None:
+            nonlocal n
             check_space(root, v.size)
             fp.parent.mkdir(parents=True, exist_ok=True)
             status.data["current"] = {"file": fp.name, "size": v.size, "received": 0}
-            for attempt in range(RETRIES):
-                try:
-                    await load_clip(host, v, fp, status)
-                    ds["done"] += 1
-                    ds["done_bytes"] += v.size
-                    n += 1
-                    break
-                except Exception as e:  # 503 bei parallelem Zugriff, Verbindungsabbrüche
-                    if disk_full(e):
-                        raise DiskFull(f"Datenträger voll beim Laden von {fp.name}") from e
-                    print(f"  Wiederholung {base}: {error_text(e)}", flush=True)
-                    status.data["message"] = f"Wiederholung {base}: {type(e).__name__}"
-                    status.save(force=True)
-                    if _shutdown:
-                        break
-                    await asyncio.sleep(5 * (attempt + 1))
-            else:
+            try:
+                await download_clip(host, v, fp, fp.with_suffix(".part"), RETRIES, lambda: _shutdown, on_chunk, on_retry)
+                ds["done"] += 1
+                ds["done_bytes"] += v.size
+                n += 1
+            except Exception as e:
+                if disk_full(e):
+                    raise DiskFull(f"Datenträger voll beim Laden von {fp.name}") from e
                 ds["failed"] += 1
-                print(f"  FEHLER {base}: aufgegeben", flush=True)
+                print(f"  FEHLER {fp.name}: aufgegeben, {error_text(e)}", flush=True)
             status.data["current"] = None
             status.data["message"] = ""
             status.save()
             if n and n % 50 == 0:
                 print(f"{n} geladen, {status.data['session_bytes'] / 1e9:.1f} GB", flush=True)
+
+        async def list_again(day) -> list[tuple]:
+            return (await list_day(datetime(day.year, day.month, day.day)))[0]
+
+        async for v, fp in late_clips_last(todo, list_again, lambda: _shutdown, status.save):
+            if _shutdown:
+                break
+            ds, size = listed[v.start_time]
+            if still_recording(v.end_time):
+                ds["recording"] += 1
+                continue
+            ds["bytes"] += v.size - size
+            await load(v, fp, ds)
 
         missing, problems = status.summary()
         status.data.update(state="abgebrochen" if _shutdown else "fertig", message=missing, current=None, rate_bps=0)
@@ -303,6 +304,7 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
                 await host.logout()
             except Exception:
                 pass
+            lock.close()
 
 
 def main():
@@ -346,7 +348,9 @@ def main():
         problems = asyncio.run(fetch(cam, config["username"], output_dir(config), args.stream, d0, d1, only, selection))
     except DiskFull as e:
         sys.exit(f"Fehler: {e}")
-    sys.exit(1 if problems else 0)
+    except Exception as e:      # kein Traceback: der Text könnte Zugangsdaten enthalten
+        sys.exit(f"Fehler: {error_text(e)}")
+    sys.exit(1 if problems or _shutdown else 0)
 
 
 if __name__ == "__main__":

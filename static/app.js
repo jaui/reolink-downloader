@@ -7,6 +7,8 @@ let DATA = null;
 let STATUS = null;
 let BY_ID = new Map();
 let renderedEv = null;
+let loadError = "";              // warum die Ereignisse zuletzt nicht geladen wurden
+const RETRY = `<button type="button" class="link" data-retry>erneut versuchen</button>`;
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -45,8 +47,8 @@ function trackOk(t) {
   if (S.rv === "open" && t.review) return false;
   if (t.kind === "person") return S.p === "1";
   // abgestellte Räder stehen dauernd im Bild -> wie Fahrzeuge nur bewegte zeigen
-  if (t.kind === "bike") return S.b === "1" && (S.near !== "1" || t.moving);
-  if (t.kind === "vehicle") return S.v === "1" && (S.near !== "1" || (t.near && t.moving) || !!t.plate);
+  if (t.kind === "bike") return S.b === "1" && (S.near !== "1" || t.moving !== false);     // null = unbekannt
+  if (t.kind === "vehicle") return S.v === "1" && (S.near !== "1" || (t.near && t.moving !== false) || !!t.plate);
   return false;
 }
 
@@ -235,10 +237,35 @@ function levelHead(title, nav, vs, extra = "") {
 function render() {
   syncFilterUI();
   renderCrumbs();
-  if (!DATA) { $("#main").innerHTML = `<p class="empty">Lade Ereignisse …</p>`; return; }
+  if (!DATA) {
+    setMain(loadError ? `<p class="empty">Ereignisse nicht geladen: ${esc(loadError)} ${RETRY}</p>` : `<p class="empty">Lade Ereignisse …</p>`);
+    return;
+  }
   const views = filtered();
   renderMain(views);
   renderDetail(views);
+}
+
+let mainHtml = null;            // zuletzt gezeichneter Inhalt von #main
+let pointerInMain = false;      // Taste in #main gedrückt: nicht neu zeichnen, sonst geht der Klick verloren
+let mainPending = false;
+
+/** #main nur ersetzen, wenn sich etwas geändert hat. Der Tastaturfokus bleibt auf demselben Eintrag. */
+function setMain(html) {
+  if (html === mainHtml) return;
+  if (pointerInMain) { mainPending = true; return; }
+  mainPending = false;
+  const main = $("#main"), el = document.activeElement;
+  const attr = main.contains(el) && ["data-ev", "data-at"].find((a) => el.hasAttribute(a));
+  const same = () => [...main.querySelectorAll(`[${attr}]`)].filter((x) => x.getAttribute(attr) === el.getAttribute(attr));
+  const i = attr ? same().indexOf(el) : -1;       // derselbe Zeitraum kann mehrfach vorkommen
+  main.innerHTML = html;
+  mainHtml = html;
+  if (i >= 0) { const found = same(); (found[i] || found[0])?.focus({ preventScroll: true }); }
+}
+
+function flushMain() {
+  if (mainPending && !pointerInMain && DATA) renderMain(filtered());
 }
 
 function renderMain(views) {
@@ -395,9 +422,9 @@ function renderPeriods(views, p) {
     const nav = { ...neighbors(p.y, years), prevTitle: "Vorheriges Jahr", nextTitle: "Nächstes Jahr" };
     head = levelHead(esc(p.y), nav, scoped);
   }
-  $("#main").innerHTML = progressPanel() + head + (keys.length
+  setMain(progressPanel() + head + (keys.length
     ? `<p class="summary">${nf(scoped.length)} Ereignisse${isAll ? "" : " in " + esc(p.y)}</p><div class="days">${rows}</div>`
-    : `<p class="empty">Keine Ereignisse für diese Filter.</p>`);
+    : `<p class="empty">Keine Ereignisse für diese Filter.</p>`));
 }
 
 /** Ebene "Monat": Zeilen = Tage, Streifen = Stunden. */
@@ -413,11 +440,11 @@ function renderDays(views, p) {
   const months = [...views.map((x) => x.e.date.slice(0, 7)), ...[...jobDays()].map((d) => d.slice(0, 7))];
   const nav = { ...neighbors(p.m, months), prevTitle: "Vorheriger Monat", nextTitle: "Nächster Monat" };
   const withEvents = days.filter((d) => groups.get(d).length).length;
-  $("#main").innerHTML = progressPanel()
+  setMain(progressPanel()
     + levelHead(`${esc(monthName(p.m))} ${esc(p.y)}`, nav, scoped, dayProgressHtml(p.m))
     + (days.length
       ? `<p class="summary">${nf(scoped.length)} Ereignisse an ${withEvents} von ${days.length} Tagen</p><div class="days">${rows}</div>`
-      : `<p class="empty">Keine Ereignisse in diesem Monat für diese Filter.</p>`);
+      : `<p class="empty">Keine Ereignisse in diesem Monat für diese Filter.</p>`));
 }
 
 function cardHtml(x, prevView) {
@@ -470,7 +497,7 @@ function renderDay(views, p) {
           <span class="day-counts">${countsHtml(hours.get(h))}</span></h3>${cardsGrid(hours.get(h))}`).join("")
       : `<p class="empty">Keine Ereignisse an diesem Tag für diese Filter.${p.d === today() ? " Heute ist noch nichts geladen bzw. ausgewertet." : ""}</p>`;
   }
-  $("#main").innerHTML = levelHead(title, nav, vs, st + dayProgressHtml(p.d)) + body;
+  setMain(levelHead(title, nav, vs, st + dayProgressHtml(p.d)) + body);
 }
 
 function renderDetail(views) {
@@ -510,7 +537,8 @@ function renderDetail(views) {
   renderedEv = e.id;
   const v = view(e) || { tracks: [], lead: e.tracks[0] };
   const lead = v.lead || e.tracks[0];
-  selKey = lead?.key || "";
+  selKey = wantKey || lead?.key || "";
+  wantKey = "";
   const start = Math.max(0, (v.tracks[0] || e.tracks[0]).t_first - 2);
 
   const video = e.video
@@ -549,6 +577,7 @@ function renderDetail(views) {
 
 // ---------- Detail: Tracks, Kennzeichen, Nachklassifikation ----------
 let selKey = "";
+let wantKey = "";        // beim nächsten Öffnen diese Spur statt der auffälligsten auswählen
 let saving = 0;          // laufende und wartende Speicherungen
 let saveCount = 0;       // abgeschlossene Speicherungen (load() erkennt daran veraltete Antworten)
 let pointerInDyn = false;
@@ -579,7 +608,7 @@ function reviewText(t) {
 
 /** Stehende Tracks gleicher Klasse an derselben Stelle (wie die Regel im Server). */
 function sameSpot(cam, t) {
-  if (t.moving || !t.box) return [];
+  if (t.moving !== false || !t.box) return [];
   const iou = (a, b) => {
     const ix = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
     const iy = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
@@ -590,7 +619,7 @@ function sameSpot(cam, t) {
   for (const ev of DATA.events) {
     if (ev.camera !== cam) continue;
     for (const x of ev.tracks) {
-      if (!x.moving && x.box && x.orig_cls === t.orig_cls && x.review?.by !== "manual"
+      if (x.moving === false && x.box && x.orig_cls === t.orig_cls && x.review?.by !== "manual"
           && iou(x.box, t.box) >= (DATA.rule_iou || 0.5)) out.push(x);
     }
   }
@@ -612,7 +641,7 @@ function renderDetailTracks(e, force = false) {
       ${t.crop ? `<img loading="lazy" src="${esc(t.plate_crop || t.crop)}" alt="">` : "<span></span>"}
       <span>
         <span class="t-title">${ICON[t.kind] || ""} ${esc(CLS[t.cls] || t.cls)} ${t.color ? `<span class="t-meta">${esc(t.color)}</span>` : ""} ${plateBadge(t, true)}${t.review?.by === "manual" ? ` <span class="badge rv">✓</span>` : ""}${t.weak ? ` <span class="badge weak" title="${esc(t.weak)}">unsicher</span>` : ""}${t.verify?.ok ? ` <span class="badge rv" title="von ${esc(t.verify.model)} bestätigt (Konf. ${t.verify.conf})">geprüft</span>` : ""}</span>
-        <span class="t-meta">${t.t_first.toFixed(1)}–${t.t_last.toFixed(1)} s · Größe ${(t.area * 100).toFixed(1)} % · Bewegung ${t.path.toFixed(2)}${t.conf != null ? " · Konf. " + t.conf : ""}${t.night ? " · IR" : ""}${esc(reviewText(t))}${ok.has(t.key) ? "" : " · ausgefiltert"}</span>
+        <span class="t-meta">${t.t_first.toFixed(1)}–${t.t_last.toFixed(1)} s · Größe ${(t.area * 100).toFixed(1)} % · Bewegung ${t.path == null ? "unbekannt" : t.path.toFixed(2)}${t.conf != null ? " · Konf. " + t.conf : ""}${t.night ? " · IR" : ""}${esc(reviewText(t))}${ok.has(t.key) ? "" : " · ausgefiltert"}</span>
       </span>
     </button>`).join("");
 
@@ -635,7 +664,7 @@ function renderDetailTracks(e, force = false) {
     const img = $("#bigcrop");
     if (img && (t.plate_crop || t.crop)) img.src = t.plate_crop || t.crop;
     if (vid && !vid.hidden) { vid.currentTime = Math.max(0, t.best_t - 1); vid.play().catch(() => {}); }
-    renderDetailTracks(BY_ID.get(e.id) || e);
+    renderDetailTracks(BY_ID.get(e.id) || e, true);     // auch beim Speichern: die Knöpfe müssen zur neuen Auswahl gehören
   }));
   bindReview(e, sel);
 }
@@ -670,11 +699,27 @@ function reviewForm(e, t) {
   </section>`;
 }
 
-async function postJson(url, body, method = "POST") {
-  const r = await fetch(url, { method, headers: { "Content-Type": "application/json" },
+const LIMIT_S = { events: 120, save: 60, status: 20 };     // so lange auf eine Antwort warten
+
+/** JSON abrufen. Ohne Zeitlimit hielte eine hängende Speicherung alle folgenden auf. */
+async function request(url, limit, opts = {}) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), limit * 1000);
+  try {
+    const r = await fetch(url, { ...opts, signal: stop.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } catch (err) {
+    if (stop.signal.aborted) throw new Error(`keine Antwort nach ${limit} s`);
+    throw err instanceof TypeError ? new Error("Server nicht erreichbar") : err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function postJson(url, body, method = "POST") {
+  return request(url, LIMIT_S.save, { method, headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.json();
 }
 
 /** Geänderte Ereignisse vom Server übernehmen, ohne alles neu zu laden. */
@@ -691,21 +736,45 @@ function mergeEvents(res) {
 }
 
 let saveQueue = Promise.resolve();
+const saveErrors = new Map();    // Track-Schlüssel -> { ev, text }: bleibt stehen, bis es klappt oder weggeklickt wird
 
-/** Speicherungen nacheinander ausführen, damit eine spätere nie eine frühere überholt. */
-function reviewAction(fn, done = "") {
+/** Hinweise des Servers und nicht gespeicherte Korrekturen (auch zu Ereignissen, die nicht mehr offen sind). */
+function renderWarnings() {
+  const lines = (DATA?.warnings || []).map(esc);
+  if (DATA && loadError) lines.push(`Anzeige nicht aktuell, Ereignisse nicht geladen: ${esc(loadError)} ${RETRY}`);
+  for (const [key, x] of saveErrors) {
+    lines.push(`Nicht gespeichert: ${esc(x.text)} <button type="button" class="link" data-open="${esc(x.ev)}" data-key="${esc(key)}">anzeigen</button>
+      <button type="button" class="link" data-dismiss="${esc(key)}">ausblenden</button>`);
+  }
+  const warn = $("#warnings");
+  warn.innerHTML = lines.map((x) => `<span>${x}</span>`).join("");
+  warn.hidden = !lines.length;
+  warn.classList.toggle("over", saveErrors.size > 0);     // auch über dem Detail (Handy: Vollbild) sichtbar
+}
+
+/** Speicherungen nacheinander ausführen, damit eine spätere nie eine frühere überholt.
+ *  Das Ergebnis ist false, wenn nicht gespeichert wurde. */
+function reviewAction(t, fn, done = "") {
   saving++;
   const evId = S.ev;
-  const say = (text) => { const m = $("#rv-msg"); if (m && S.ev === evId) m.textContent = text; };
+  const say = (text) => { const m = $("#rv-msg"); if (m && S.ev === evId && selKey === t.key) m.textContent = text; };
   say("speichert …");
   saveQueue = saveQueue.then(async () => {
     let res = null, text = done;
     try { res = await fn(); } catch (err) { text = "Fehler beim Speichern: " + err.message; }
     saving--;
     saveCount++;
-    if (res) mergeEvents(res);
+    if (res) {
+      saveErrors.delete(t.key);
+      mergeEvents(res);
+    } else {
+      const e = BY_ID.get(evId);
+      saveErrors.set(t.key, { ev: evId, text: `${e ? `${fmtDate(e.date)} ${e.time} · ${e.camera} · ` : ""}${CLS[t.cls] || t.cls} (${text})` });
+    }
+    renderWarnings();
     flushDyn();
     say(text);
+    return !!res;
   });
   return saveQueue;
 }
@@ -714,7 +783,7 @@ function reviewAction(fn, done = "") {
  *  sie bekommt den Track in dem Stand, den er nach den vorherigen Speicherungen hat. */
 function saveReview(t, patch) {
   const evId = S.ev;
-  return reviewAction(() => {
+  return reviewAction(t, () => {
     const cur = BY_ID.get(evId)?.tracks.find((x) => x.key === t.key) || t;
     return postJson("/api/label", { key: t.key, ...(typeof patch === "function" ? patch(cur) : patch) });
   }, "gespeichert");
@@ -728,16 +797,43 @@ function bindReview(e, t) {
   });
   $("#rv-ok")?.addEventListener("click", () => saveReview(t, (x) => (
     { cls: x.cls === "fp" && x.review?.by === "rule" ? x.orig_cls : x.cls })));
-  $("#rv-reset")?.addEventListener("click", () => reviewAction(() => postJson("/api/label", { key: t.key, reset: true })));
-  $("#rv-veh")?.addEventListener("change", (ev) => {
-    saveReview(t, { vehicle: ev.target.value || null });
-    ev.target.blur();        // Auswahl fertig: Ansicht darf neu gezeichnet werden
-  });
+  $("#rv-reset")?.addEventListener("click", () => reviewAction(t, () => postJson("/api/label", { key: t.key, reset: true })));
+  bindVehicle(e, t);
   $("#rv-plate")?.addEventListener("change", (ev) => saveReview(t, { plate: ev.target.value.trim() || null }));
   $("#rv-plate")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.target.blur(); });
-  $("#rv-rule")?.addEventListener("click", () => reviewAction(() => postJson("/api/rule", { key: t.key })));
+  $("#rv-rule")?.addEventListener("click", () => reviewAction(t, () => postJson("/api/rule", { key: t.key })));
   $("#rv-unrule")?.addEventListener("click", (ev) =>
-    reviewAction(() => postJson(`/api/rule/${ev.target.dataset.rule}`, null, "DELETE")));
+    reviewAction(t, () => postJson(`/api/rule/${ev.target.dataset.rule}`, null, "DELETE")));
+}
+
+/** Fahrzeugliste: mit der Maus gewählt = sofort speichern. Per Tastatur löst schon jeder Buchstabe und jede
+ *  Pfeiltaste "change" aus, deshalb dort erst mit Enter oder beim Verlassen. Der Fokus bleibt in der Liste, sonst
+ *  gälten weitere Buchstaben als Kürzel. */
+function bindVehicle(e, t) {
+  const veh = $("#rv-veh");
+  if (!veh) return;
+  let byKey = false, saved = veh.value;
+  const save = async () => {
+    if (veh.value === saved) return;
+    const before = saved;
+    saved = veh.value;
+    if (!await saveReview(t, { vehicle: saved || null })) { saved = before; return; }
+    if (document.activeElement === veh && veh.value === saved && !saving) {   // Kennzeichen oben auffrischen
+      renderDetailTracks(BY_ID.get(e.id) || e, true);
+      $("#rv-veh")?.focus();
+    }
+  };
+  veh.addEventListener("pointerdown", () => { byKey = false; });
+  veh.addEventListener("keydown", (ev) => {
+    byKey = true;
+    if (ev.key === "Enter" && veh.value !== saved) { ev.preventDefault(); save(); }    // sonst klappt die Liste auf
+    else if (ev.key === "Escape") { veh.value = saved; $("#rv-msg").textContent = ""; }
+  });
+  veh.addEventListener("change", () => {
+    if (byKey) $("#rv-msg").textContent = "Enter speichert die Auswahl";
+    else save();
+  });
+  veh.addEventListener("blur", save);
 }
 
 function reviewKey(ev) {
@@ -813,6 +909,18 @@ function bindUI() {
       window.scrollTo(0, 0);
       return;
     }
+    if (ev.target.closest("[data-retry]")) { load(); return; }
+    const dismiss = ev.target.closest("[data-dismiss]");
+    if (dismiss) { saveErrors.delete(dismiss.dataset.dismiss); renderWarnings(); return; }
+    const open = ev.target.closest("[data-open]");
+    if (open) {
+      wantKey = open.dataset.key;
+      renderedEv = null;             // auch neu aufbauen, wenn das Ereignis schon offen ist
+      S.ev = open.dataset.open;
+      writeHash(true);
+      render();
+      return;
+    }
     const c = ev.target.closest(".card[data-ev]");
     if (c) { S.ev = c.dataset.ev; writeHash(true); return; }
     const go = ev.target.closest("[data-go]");
@@ -832,15 +940,16 @@ function bindUI() {
     }
   });
 
-  // Zurückgestelltes Neuzeichnen von #dyn nachholen, sobald nichts mehr darin passiert
+  // Zurückgestelltes Neuzeichnen von #dyn und #main nachholen, sobald nichts mehr darin passiert
   let release;
-  document.addEventListener("pointerdown", (ev) => { clearTimeout(release); pointerInDyn = !!ev.target.closest?.("#dyn"); });
+  document.addEventListener("pointerdown", (ev) => { clearTimeout(release); pointerInDyn = !!ev.target.closest?.("#dyn"); pointerInMain = !!ev.target.closest?.("#main"); });
   for (const type of ["pointerup", "pointercancel"]) {
-    document.addEventListener(type, () => { release = setTimeout(() => { pointerInDyn = false; flushDyn(); }, 100); });
+    document.addEventListener(type, () => { release = setTimeout(() => { pointerInDyn = pointerInMain = false; flushDyn(); flushMain(); }, 100); });
   }
-  document.addEventListener("click", () => { pointerInDyn = false; }, true);   // Klick ist angekommen
+  document.addEventListener("click", () => { pointerInDyn = pointerInMain = false; }, true);   // Klick ist angekommen
   document.addEventListener("focusout", () => setTimeout(flushDyn, 0));
 
+  window.addEventListener("beforeunload", (ev) => { if (saving > 0) ev.preventDefault(); });    // sonst wäre die Korrektur weg
   window.addEventListener("hashchange", () => { readHash(); render(); });
 }
 
@@ -849,32 +958,37 @@ function scrollToActive() {
 }
 
 // ---------- Daten ----------
-async function load() {
+let loading = null;          // laufendes load(): nicht mehrere nebeneinander
+
+function load() {
+  loading ??= loadEvents().finally(() => { loading = null; });
+  return loading;
+}
+
+async function loadEvents() {
   $("#status").textContent = "lädt …";
   try {
-    const count = saveCount;
-    const r = await fetch("/api/events", { cache: "no-store" });
-    if (!r.ok) throw new Error(r.status);
-    const data = await r.json();
-    if (count !== saveCount) return load();   // inzwischen gespeichert: Antwort kann veraltet sein
+    let count, data;
+    do {                     // inzwischen gespeichert: Antwort kann veraltet sein
+      count = saveCount;
+      data = await request("/api/events", LIMIT_S.events, { cache: "no-store" });
+    } while (count !== saveCount);
     DATA = data;
+    loadError = "";
     BY_ID = new Map(DATA.events.map((e) => [e.id, e]));
     buildCamSeg();
-    const warn = $("#warnings");
-    warn.textContent = (DATA.warnings || []).join(" · ");
-    warn.hidden = !warn.textContent;
     $("#status").textContent = `Stand ${DATA.generated.slice(11)} · ${DATA.events.length} Clips`;
   } catch (err) {
+    loadError = err.message;
     $("#status").textContent = "Fehler beim Laden";
   }
+  renderWarnings();
   render();
 }
 
 async function loadStatus() {
   try {
-    const r = await fetch("/api/status", { cache: "no-store" });
-    if (!r.ok) return;
-    STATUS = await r.json();
+    STATUS = await request("/api/status", LIMIT_S.status, { cache: "no-store" });
   } catch (err) {
     return;
   }
