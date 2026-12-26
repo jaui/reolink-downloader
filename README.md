@@ -213,3 +213,115 @@ python timelapse.py --input-dir c:\video.in --date all --duration 60
 # Nur ein Tag, halbe Auflösung
 python timelapse.py --input-dir c:\video.in --date 2026-02-15 --width 960 --height 540
 ```
+
+---
+
+# Erkennungs-Pipeline (Personen, Fahrräder, Fahrzeuge, Kennzeichen)
+
+Zweistufig, damit nicht alle 12-MP-Clips geladen werden müssen:
+
+1. **Sub-Stream laden** (klein, ~1/5 der Größe) und **Personen/Fahrräder/Fahrzeuge erkennen** (`detect.py`).
+2. Nur Clips mit **nahen, fahrenden Fahrzeugen** im **Main-Stream** nachladen und **Kennzeichen lesen** (`plates_scan.py`).
+3. Ergebnisse im **Ereignis-Viewer** ansehen (`viewer.py`, siehe unten).
+
+## Werkzeuge
+
+Erkennung und Kennzeichen laufen in einem eigenen venv unter `c:\localapps\alpr` (nur CPU):
+
+```bash
+python -m venv c:\localapps\alpr\venv
+c:\localapps\alpr\venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cpu
+c:\localapps\alpr\venv\Scripts\pip install ultralytics "fast-alpr[onnx]" opencv-python-headless truststore lap
+```
+
+Modelle liegen in `c:\localapps\alpr\models` (`yolo11n.pt`, fast-alpr-Modelle werden beim ersten Lauf dorthin geladen). ffmpeg wie beim Timelapse unter `c:\localapps\ffmpeg\bin`.
+
+## Ablauf
+
+```bash
+# 1. Sub-Stream laden (je Kamera nur ein Download gleichzeitig; Kameras parallel möglich)
+python fetch_clips.py --camera garage2 --stream sub --from 2026-10-22 --to 2026-11-18
+
+# 2. Stufe 1: Personen, Zweiräder (+ Fahrzeuge bei garage2), dauerhaft alle 10 min neue Clips
+c:\localapps\alpr\venv\Scripts\python detect.py --camera garage2 --classes all --watch 600
+c:\localapps\alpr\venv\Scripts\python detect.py --camera schuppen2 --classes person,bike --watch 600
+
+# Clips mit Personen im aktuellen Format neu auswerten (z. B. nach Änderungen an der Erkennung)
+c:\localapps\alpr\venv\Scripts\python detect.py --camera garage2 --classes all --redo-persons
+
+# 3. Main-Stream nur für Clips mit nahen, fahrenden Fahrzeugen nachladen
+python fetch_clips.py --camera garage2 --stream main --from 2026-10-22 --to 2026-11-18 ^
+    --from-events downloads\detections\garage2\events.jsonl
+
+# 4. Stufe 2: Kennzeichen lesen
+c:\localapps\alpr\venv\Scripts\python plates_scan.py --camera garage2
+
+# Kameraeinstellungen (Bild/Nacht/IR) auslesen
+python camsettings.py --camera garage2
+```
+
+| Skript | wichtige Optionen |
+|---|---|
+| `fetch_clips.py` | `--camera`, `--stream main\|sub`, `--from`, `--to`, `--only <liste.txt>`, `--from-events <events.jsonl>`, `--min-area` (0.02), `--min-path` (0.05) |
+| `detect.py` | `--camera` oder Ordner/Dateien + `--out`, `--classes` (Komma-Liste aus `person`, `bike` = Fahrrad/Motorrad, `vehicle` = Auto/Bus/LKW, oder `all`), `--redo-persons` (bearbeitete Clips mit Personen neu auswerten, Fortschritt in `done_v2.txt`), `--fps` (2), `--from`, `--to`, `--watch SEK` |
+| `plates_scan.py` | `--camera` oder Ordner/Dateien + `--out`, `--from`, `--to`, `--fps` (2), `--min-plate-area` (0.008), `--keep-area` (0.02) |
+
+Alle Schritte sind fortsetzbar (`done.txt` bzw. vorhandene Dateien werden übersprungen).
+
+**Nachts** überstrahlt die IR-Beleuchtung die reflektierenden Kennzeichen; Lesungen gelingen praktisch nur bei Tageslicht oder im Farbmodus.
+
+---
+
+# Ereignis-Viewer (`viewer.py`)
+
+Kleine Web-App (Flask) zum Durchsehen der erkannten **Personen**, **Räder** und **Fahrzeuge** inkl. Kennzeichen-Lesungen. Läuft lokal; Bilder und Videos verlassen den Rechner nicht.
+
+- Filter: Kamera, Personen/Räder/Fahrzeuge, Tag/Nacht, Zeitraum, „nur nah & bewegt" (blendet geparkte Autos, entfernten Verkehr und abgestellte Räder aus), Suche nach Kennzeichen oder Fahrzeugname
+- Drilldown: Jahre → Monate → Tage → Stunden → Detail mit Video, Bildausschnitten, Kennzeichen; Start ist der aktuelle Tag. Jede Zeile hat einen Zeitstreifen (Monate/Tage/Stunden), ein Klick auf ein Fach springt direkt dorthin
+- Personenzahl auf den Karten: `2` = zwei Spuren, gleichzeitig im Bild; `1–3` = höchstens eine gleichzeitig, aber drei Spuren (eine Person bekommt nach Verdeckung oft eine neue Spur)
+- Nachklassifikation im Detail: Klasse korrigieren (Person, Fahrrad, Auto, LKW/Transporter, Bus, Motorrad, Tier, Fehlalarm), bestätigen, Fahrzeug aus der Watchlist zuordnen oder Kennzeichen von Hand eintragen (danach per Suche auffindbar). Tasten: `B` bestätigen, `F` Fehlalarm, `P` Person, `R` Fahrrad, `A` Auto, `L` LKW, `T` Tier. Für stehende Fehlalarme (z. B. Gartenstuhl als „Person“) gibt es eine Regel „alle stehenden Erkennungen dieser Klasse an dieser Stelle“. Filter „Prüfung“: Alle / Offen / Geprüft / Fehlalarme
+- Unsichere Erkennungen (Prüfstufe mit YOLO11m nicht bestätigt, sehr schwache oder sehr kurze Spuren) sind ausgeblendet und unter „Fehlalarme“ mit Badge „unsicher“ zu sehen; nachgeprüfte Spuren tragen „geprüft“
+- Korrekturen liegen in `downloads/detections/labels.db` (SQLite); die Erkennungsdateien bleiben unverändert
+- Responsiv (Handy: Detail als Vollbild), Zustand im URL-Hash (Zurück-Taste, Lesezeichen), Aktualisierung alle 60 s
+- Download-Fortschritt: Karte je laufendem `fetch_clips.py` (geladen/erkannt, MB/s, Restzeit, aktueller Clip, Erkennung aktiv?) und je Tag in der Tagesübersicht; Tage ohne Ereignisse erscheinen ebenfalls (Zeitverlauf lückenlos)
+- Darstellung: System / Hell (Sonne) / Dunkel (Mond), wird im Browser gemerkt
+
+## Installation & Start
+
+```bash
+venv\Scripts\activate
+pip install -r requirements-viewer.txt
+python viewer.py                      # http://127.0.0.1:8765/
+python viewer.py --host 0.0.0.0       # im LAN erreichbar (z. B. Handy), Zugriff nur mit ausgegebenem Token-Link
+```
+
+| Option | Bedeutung |
+|---|---|
+| `--port` | Port (Standard 8765) |
+| `--host` | Adresse (Standard 127.0.0.1; bei anderer Adresse ist ein Token nötig. Es wird einmal erzeugt, in der Windows-Anmeldeinformationsverwaltung gespeichert und bleibt über Neustarts gleich; der Link steht in der Startausgabe, z. B. `http://keller:8765/?token=…`, danach merkt sich der Browser es 30 Tage per Cookie) |
+| `--new-token` | neues Token erzeugen (alte Links/Cookies werden ungültig) |
+| `--det-dir` | Ordner mit den Erkennungsdaten (Standard `<output_dir>/detections`) |
+| `--plates-camera` | Kamera, zu der `plates/tracks.jsonl` gehört (Standard `garage2`) |
+
+## Watchlist
+
+`watchlist.json` neben dem Skript (nicht im Git, Vorlage `watchlist.json.example`):
+
+```json
+{ "AB CD 123": "Beispielauto blau" }
+```
+
+Treffer werden grün markiert: `exakt`, `teil` (Teil hinter dem Ortskürzel), `fuzzy` (1 Zeichen Abweichung) oder `neben` (Nebenlesung).
+
+## Erwartete Daten
+
+```
+downloads/detections/
+├── <kamera>/events.jsonl     # eine Zeile je Track: cls, video ("<datum>/<datei>.mp4"), t_first, t_last,
+│                             # best_t, max_area, path, max_conf, ir, box, crop
+├── <kamera>/crops/*.jpg
+└── plates/tracks.jsonl       # Kennzeichen-Lesungen (Main-Stream): video, reads[{t,text,conf,png}], veh_jpg, color
+    plates/veh/*.jpg, plates/plates/*.png
+```
+
+Videos werden aus der Download-Ablage abgespielt, bevorzugt der Sub-Stream (`<name>_sub_<host>`, H.264). Main-Stream-Clips (H.265, 12 MP) kann der Browser meist nicht abspielen; dann wird ein Download-Link angezeigt.
