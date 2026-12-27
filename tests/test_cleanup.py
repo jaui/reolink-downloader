@@ -199,13 +199,14 @@ def test_done_entries_of_deleted_clips_go(cleanup, data):
 
 
 def test_done_entries_with_size_and_time(cleanup, data, viewer):
+    at = "2026-12-01T10:00:00.000"
     clip = f"{OLD}_12-00-00.mp4"
     viewer.write("garage2/done.txt", [f"{OLD}/{clip}\t1234"], "a")
-    viewer.write("plates/done.txt", [f"{clip}\tgarage2\t1234\t2026-12-01T10:00:00.000", f"{clip}\t\t1234\tx",
-                                     f"{clip}\tfrüher\t1234\tx"], "a")
+    viewer.write("plates/done.txt", [f"{clip}\tgarage2\t1234\t{at}", f"{clip}\t\t1234\t{at}",
+                                     f"{clip}\tfrüher\t1234\t{at}"], "a")
     assert cleanup("--older-than", "30", "--what", "events,plates", "--delete") == 0
     assert clip not in text(data, "garage2/done.txt")
-    assert [x for x in text(data, "plates/done.txt").splitlines() if clip in x] == [f"{clip}\tfrüher\t1234\tx"]
+    assert [x for x in text(data, "plates/done.txt").splitlines() if clip in x] == [f"{clip}\tfrüher\t1234\t{at}"]
 
 
 @pytest.fixture

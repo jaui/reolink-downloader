@@ -30,7 +30,7 @@ import keyring
 from reolink_aio.api import Host
 
 from clip_common import (LIST_RETRIES, clip_files, disk_full, download_clip, error_text, late_clips_last, list_vods,
-                         lock_folder, read_config, read_jsonl, remove_old_parts, still_recording)
+                         lock_folder, read_config, read_jsonl, remove_old_parts, still_recording, sub_versions, superseded)
 from timelapse import parse_video_start
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -68,10 +68,28 @@ def find_camera(config: dict, name: str) -> dict:
 def times_from_events(path: Path, min_area: float, min_path: float) -> list[datetime]:
     """Clip-Startzeiten mit nahen, fahrenden Fahrzeugen aus events.jsonl (Stufe 1)."""
     out = set()
-    for tr in read_jsonl(path):
-        if tr.get("cls") in ("car", "bus", "truck") and tr.get("max_area", 0) >= min_area \
-                and tr.get("path", 0) >= min_path:
-            out.add(parse_video_start(Path(tr.get("video", ""))))
+    groups, latest, completed = sub_versions(path.parent)
+    rows = read_jsonl(path)
+    old = {tr["video"] for tr in rows if tr.get("v", 1) == 1 and isinstance(tr.get("video"), str)}
+    cars = []
+    newer = set()
+    for tr in rows:
+        rel = tr.get("video")
+        if tr.get("cls") not in ("car", "bus", "truck") or not isinstance(rel, str):
+            continue
+        if tr.get("v", 1) >= 2:
+            if (rel in old and rel not in groups) or superseded(tr, "vehicle", latest, completed):
+                continue
+            newer.add(rel)
+        cars.append(tr)
+    for tr in cars:
+        rel = tr["video"]
+        # Bei alten Abschlüssen ohne Klassen verraten erst die v2-Zeilen, was ersetzt wurde.
+        if tr.get("v", 1) == 1 and rel in groups:
+            if "vehicle" in (groups[rel] or ()) or groups[rel] is None and rel in newer:
+                continue
+        if (tr.get("max_area") or 0) >= min_area and (tr.get("path") or 0) >= min_path:
+            out.add(parse_video_start(Path(rel)))
     return sorted(out - {None})      # None: Datei nicht nach dem Namensschema, z. B. eine Kopie
 
 
@@ -128,14 +146,16 @@ class Status:
         tmp = self.path.with_suffix(".tmp")
         try:
             tmp.write_text(text, encoding="utf-8")
-            for _ in range(5):   # Leser kann die Datei kurz geöffnet haben (Windows)
+            for attempt in range(5):   # Leser kann die Datei kurz geöffnet haben (Windows)
                 try:
                     os.replace(tmp, self.path)
                     return
                 except PermissionError:
+                    if attempt == 4:
+                        raise
                     time.sleep(0.2)
         except OSError as e:
-            if not self._warned:
+            if force or not self._warned:
                 self._warned = True
                 print(f"  Hinweis: Statusdatei nicht schreibbar ({error_text(e)})", flush=True)
             if force:
@@ -164,6 +184,12 @@ def check_space(folder: Path, need: int) -> None:
                        f"(Reserve {FREE_RESERVE / 1e9:.1f} GB)")
 
 
+def finished(ds: dict, fp: Path, size: int):
+    ds["done"] += 1
+    ds["done_bytes"] += size
+    ds.setdefault("files", []).append(fp.name)
+
+
 async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime, d1: datetime,
                 only: list[datetime] | None, selection: str) -> int:
     """Lädt die Clips; gibt die Zahl der fehlenden Clips und nicht abgefragten Tage zurück."""
@@ -183,10 +209,9 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
     remove_old_parts(target)
     host = Host(cam["host"], username, password, use_https=cam.get("use_https") is True, stream=stream)
 
-    async def list_day(day: datetime, retries: int = LIST_RETRIES) -> tuple[list[tuple], str | None]:
-        files, problem = await list_vods(host, cam.get("channel", 0), day, day.replace(hour=23, minute=59, second=59),
-                                         stream, retries)
-        return clip_files(sorted(files, key=lambda v: v.start_time), target), problem
+    async def list_day(day: datetime, retries: int = LIST_RETRIES) -> tuple[list, str | None]:
+        return await list_vods(host, cam.get("channel", 0), day, day.replace(hour=23, minute=59, second=59),
+                               stream, retries)
 
     def complete(v, fp: Path) -> bool:
         return fp.exists() and fp.stat().st_size >= max(v.size or 0, 1)
@@ -210,7 +235,9 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
             if problem:
                 ds["list_failed"] = 1
                 print(f"  FEHLER {day:%Y-%m-%d}: {problem}", flush=True)
-            for v, fp in files:
+            source = f"{stream}:{cam.get('channel', 0)}"
+            uncertain = {v.start_time.date() for v in files} if problem else set()
+            for v, fp in clip_files(sorted(files, key=lambda v: v.start_time), target, source, uncertain=uncertain):
                 st = v.start_time.replace(tzinfo=None)
                 if only is not None and not any(abs((st - o).total_seconds()) <= MATCH_TOLERANCE_S for o in only):
                     continue
@@ -220,12 +247,11 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
 
                 ds["clips"] += 1
                 ds["bytes"] += v.size
-                if complete(v, fp):
-                    ds["done"] += 1
-                    ds["done_bytes"] += v.size
+                if complete(v, fp) and not still_recording(v.end_time):
+                    finished(ds, fp, v.size)
                 else:
                     todo.append((v, fp))
-                    listed[v.start_time] = ds, v.size
+                    listed[v.file_name, v.start_time] = ds, v.size
             status.data["message"] = f"Liste {day:%Y-%m-%d}"
             status.save()
             day += timedelta(days=1)
@@ -260,8 +286,7 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
             status.data["current"] = {"file": fp.name, "size": v.size, "received": 0}
             try:
                 await download_clip(host, v, fp, fp.with_suffix(".part"), RETRIES, lambda: _shutdown, on_chunk, on_retry)
-                ds["done"] += 1
-                ds["done_bytes"] += v.size
+                finished(ds, fp, v.size)
                 n += 1
             except Exception as e:
                 if disk_full(e):
@@ -274,22 +299,30 @@ async def fetch(cam: dict, username: str, root: Path, stream: str, d0: datetime,
             if n and n % 50 == 0:
                 print(f"{n} geladen, {status.data['session_bytes'] / 1e9:.1f} GB", flush=True)
 
-        async def list_again(day) -> list[tuple]:
-            return (await list_day(datetime(day.year, day.month, day.day)))[0]
+        async def list_again(day):
+            return await list_day(datetime(day.year, day.month, day.day))
 
         async for v, fp in late_clips_last(todo, list_again, lambda: _shutdown, status.save):
             if _shutdown:
                 break
-            ds, size = listed[v.start_time]
+            ds, size = listed[v.file_name, v.start_time]
+            if fp is None:
+                ds["list_failed"] = 1
+                ds["failed"] += 1
+                continue
             if still_recording(v.end_time):
                 ds["recording"] += 1
                 continue
             ds["bytes"] += v.size - size
-            await load(v, fp, ds)
+            if complete(v, fp):
+                finished(ds, fp, v.size)
+            else:
+                await load(v, fp, ds)
 
         missing, problems = status.summary()
-        status.data.update(state="abgebrochen" if _shutdown else "fertig", message=missing, current=None, rate_bps=0)
-        print(f"{'Abgebrochen' if _shutdown else 'Fertig'}: {n} Clips geladen, "
+        state = "abgebrochen" if _shutdown else "fehler" if problems else "fertig"
+        status.data.update(state=state, message=missing, current=None, rate_bps=0)
+        print(f"{state.capitalize()}: {n} Clips geladen, "
               f"{status.data['session_bytes'] / 1e9:.1f} GB" + (f". ACHTUNG: {missing}" if missing else ""), flush=True)
         return problems
     except BaseException as e:

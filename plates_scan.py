@@ -145,10 +145,15 @@ def open_clips(videos: list[Path], donef: Path, camera: str | None) -> list[Path
     """Noch nicht bearbeitete Clips und solche, die seitdem mit anderer Größe neu geladen wurden (Format von
     done.txt: siehe read_done). Einträge ohne Kamera (alte und Läufe ohne --camera) gelten für jede Kamera,
     Einträge ohne Größe für jede Größe, damit alte Clips nicht ein zweites Mal ausgewertet werden."""
-    done = {(f[0], (f[1:2] or [""])[0]): done_size(f, 2) for f in read_done(donef)}
+    broken = set()
+    rows = read_done(donef, plates=True, broken=broken, camera=camera)
+    done = {(f[0], (f[1:2] or [""])[0]): done_size(f, 2) for f in rows}
 
     def is_done(v: Path) -> bool:
-        sizes = [done[k] for k in ((v.name, ""), (v.name, camera or "")) if k in done]
+        keys = ((v.name, ""), (v.name, camera or ""))
+        if v.name in broken:
+            return False
+        sizes = [done[k] for k in keys if k in done]
         return bool(sizes) and (None in sizes or not v.exists() or v.stat().st_size in sizes)
     return [v for v in videos if not is_done(v)]
 

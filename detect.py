@@ -311,13 +311,18 @@ _bad_clips: dict = {}       # defekte Clips dieses Laufs -> (Größe, Änderungs
 
 
 def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
-    done = {f[0]: done_size(f, 1) for f in read_done(out / "done.txt")}      # Größe None: alter Eintrag ohne Angabe
+    bad_done, bad_v2 = set(), set()
+    done = {f[0]: done_size(f, 1) for f in read_done(out / "done.txt", broken=bad_done)}
+    versions = read_done(out / "done_v2.txt", broken=bad_v2)
+    wanted = set(group_names(args.classes).split(","))
+    covered, sizes = {}, {}
+    for f in versions:
+        key, size = f[0], done_size(f, 3)
+        if size != sizes.get(key):
+            covered[key] = set()       # andere Videofassung, frühere Klassen zählen nicht mehr
+        sizes[key] = size
+        covered.setdefault(key, set()).update(f[1].split(",") if len(f) > 1 else ())
     if args.redo_persons:
-        # Neu im Format v2: schon bearbeitete Clips mit Personen (Radfahrer sind auch Personen), soweit sie nicht
-        # schon für alle gewünschten Klassen neu ausgewertet sind
-        wanted, covered = set(group_names(args.classes).split(",")), {}
-        for f in read_done(out / "done_v2.txt"):
-            covered.setdefault(f[0], set()).update(f[1].split(",") if len(f) > 1 else ())
         with_person = set()
         if (out / "events.jsonl").exists():
             with_person = {r.get("video") for r in read_jsonl(out / "events.jsonl") if r.get("cls") == "person"}
@@ -325,11 +330,21 @@ def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
         unknown = sum(key in with_person and not covered[key] for key in covered)
         if unknown:
             log(f"Hinweis: {unknown} Clip(s) bleiben ausgelassen, weil done_v2.txt ihre Klassen nicht nennt")
-        todo = lambda key, size: (key in done and key in with_person   # noqa: E731
-                                  and (key not in covered or bool(covered[key]) and not wanted <= covered[key]))
-    else:
-        # Andere Größe als bei der Auswertung: der Clip war damals unvollständig und wurde neu geladen
-        todo = lambda key, size: key not in done or done[key] not in (None, size)   # noqa: E731
+
+    def todo(key, size):
+        if args.redo_persons and (key not in done or key not in with_person):
+            return False
+        if sizes.get(key) is not None:
+            if not args.redo_persons and (key not in done or done[key] not in (None, size)):
+                return True
+            return sizes[key] != size or not wanted <= covered[key]
+        # Alte Einträge ohne Größenangabe zu den Klassen bleiben gültig.
+        if key in done and done[key] not in (None, size):
+            return True
+        if args.redo_persons:
+            return key not in covered or bool(covered[key]) and not wanted <= covered[key]
+        return key not in done
+
     n = 0
     for video in find_clips(inputs, args.date_from, args.date_to):
         key = f"{video.parent.name}/{video.name}"
@@ -337,7 +352,7 @@ def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
             stat = video.stat()
         except OSError:
             continue        # inzwischen gelöscht
-        if not todo(key, stat.st_size):
+        if key not in bad_v2 and (args.redo_persons or key not in bad_done) and not todo(key, stat.st_size):
             continue
         state = (stat.st_size, stat.st_mtime_ns)
         if _bad_clips.get(key) == state:
@@ -346,7 +361,7 @@ def run_pass(args, inputs: list[Path], out: Path, verifier: Verifier) -> int:
         try:
             frames, kept, at = process(video, out, args.classes, args.fps, args.models / "yolo11n.pt", verifier)
             # Hinter dem Clip die ausgewerteten Klassen: der Viewer ersetzt nur deren ältere Zeilen
-            append_lines(out / "done_v2.txt", [f"{key}\t{group_names(args.classes)}\t{at}"])
+            append_lines(out / "done_v2.txt", [f"{key}\t{group_names(args.classes)}\t{at}\t{stat.st_size}"])
             if not args.redo_persons:
                 append_lines(out / "done.txt", [f"{key}\t{stat.st_size}"])
         except Exception as e:

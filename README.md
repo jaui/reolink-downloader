@@ -76,6 +76,14 @@ Für jede gefundene Aufnahme:
   └── Fortschritt anzeigen: [Nr/Gesamt %] [Speed, ETA] Dateiname
 ```
 
+Beide Downloader reservieren den lokalen Dateinamen vor dem Laden in `.recordings.db` im jeweiligen Kameraordner. Die Zuordnung zur Kameradatei bleibt bei einem Abbruch und bei wechselnden Tageslisten erhalten. **Diese Datei beim Umziehen oder Sichern mitnehmen.** Bei lückenhafter Tagesliste bleiben Sekunden mit unbekannten Altdateien bis zum nächsten vollständigen Lauf offen. Bei genau einer Aufnahme und einer Datei pro Sekunde wird der Name übernommen. Ein zu kurzes Teilstück wird erst nach erfolgreichem Laden ersetzt. In der doppelten Herbststunde (MEZ/MESZ) bleibt es separat. Mehrere Dateien derselben Sekunde werden nur übernommen, wenn alle Größen verschieden sind und genau zu allen Aufnahmen passen. Bei unklarer Zuordnung bleiben vorhandene Dateien liegen und die Aufnahmen bekommen eigene Namen. Das kann zusätzlichen Platz kosten.
+
+Bei Endzeiten mit UTC-Versatz zählt für die Wartefrist die tatsächlich verstrichene Zeit, auch bei der Zeitumstellung. Ohne Versatz bleibt die doppelte Herbststunde mehrdeutig.
+
+Zu kurze Übertragungen bleiben als `.incomplete` getrennt liegen. Nach einem erfolgreichen Download wird das Teilstück entfernt. Kann die Kamera einen gerade endenden Clip bei der Nachabfrage nicht eindeutig bestätigen, bleibt er offen. Den Tag später erneut laden.
+
+Bei Kamerafehlern nennen Konsole und Status den Fehlertyp und eine kurze Ursache, etwa eine abgelehnte Anmeldung oder eine Zeitüberschreitung. Der vollständige Fehlertext der Kamerabibliothek kann Zugangsdaten enthalten und wird weggelassen.
+
 Fällt eine Datei, ein Tag oder eine Kamera aus, läuft der Rest weiter. Was fehlt, steht am Ende der Ausgabe, der Rückgabecode ist dann 1 (auch nach einem Abbruch mit `Ctrl+C`). Reste abgebrochener Downloads (`.part`) werden beim nächsten Lauf gelöscht, wenn sie älter als ein Tag sind.
 
 **Listing-Verhalten:**
@@ -173,16 +181,26 @@ python cleanup.py --older-than 90 --what videos,events --delete
 | `--what LISTE` | Pflicht: `videos` (Clips), `events` (Bildausschnitte und Erkennungen), `plates` (Kennzeichenbilder und Lesungen), `labels` (Korrekturen von Hand, nicht wiederherstellbar) |
 | `--delete` | wirklich löschen; ohne diesen Schalter ist es ein Probelauf |
 | `--allow-empty` | auch löschen, wenn von einer Kamera dann nichts übrig bleibt |
+| `--det-dir PFAD` | Erkennungsordner wie beim Viewer, sonst `<output_dir>/detections` |
+| `--plates-camera NAME` | Kamera für alte Kennzeichen ohne Kameraangabe wie beim Viewer, sonst `garage2` |
 
-Gelöscht werden nur Dateien nach dem eigenen Namensschema im `output_dir` und nur von Kameras aus `config.json`, Verknüpfungen werden nicht verfolgt. Im Zweifel bleibt etwas liegen; es steht dann unter „NICHT gelöscht, bitte prüfen“, und der Rückgabecode ist 1:
+Beide Läufe nennen den Pfad zu `labels.db`. Bei einem abweichenden Ordner oder Kameranamen dieselben Optionen wie für den Viewer angeben. Der Viewer vermerkt beides in `<output_dir>/.viewer.json`. Bei einem Widerspruch verweigern die Programme den Zugriff. Vor einem gewollten Wechsel alle Viewer beenden, Korrekturen und Zuordnung prüfen und die bisherige Datei `.viewer.json` als Sicherung umbenennen. Dann den Viewer mit den neuen Optionen starten.
 
-- **Alles wäre alt:** Ist auch die neueste Aufnahme einer Kamera älter als die Frist, geht vielleicht die Uhr des PCs vor, oder die Kamera war lange aus. Uhr prüfen, dann mit `--allow-empty` wiederholen.
+**Beim Umstieg** Viewer und Cleanup zusammen aktualisieren. Falls bisher ein anderer Erkennungsordner oder eine andere Kennzeichenkamera benutzt wurde, zuerst den neuen Viewer mit den bisherigen Optionen starten. Einen früheren externen Ordner kann Cleanup ohne Vermerk nicht finden.
+
+Gelöscht werden nur Dateien nach dem eigenen Namensschema in der Aufnahme- und Erkennungsablage und nur von Kameras aus `config.json`, Verknüpfungen werden nicht verfolgt. Im Zweifel bleibt etwas liegen; es steht dann unter „NICHT gelöscht, bitte prüfen“, und der Rückgabecode ist 1:
+
+- Solange geschützte Ergebnisse bleiben, bleiben auch ihre Abschlusszeilen erhalten. Scheitert das Umschreiben einer Ergebnisdatei, überspringt Cleanup die davon abhängigen Dateien. Nach Schließen des Lesers den Lauf wiederholen.
+- Bei **mehrdeutiger Zuordnung** durch zwei Kameras oder Streams mit demselben Zielordner, mehrere Korrekturdateien oder widersprüchliche Korrekturen stoppt der Lauf vor dem Löschen. Groß- und Kleinschreibung allein spielt keine Rolle.
+- **Alles wäre alt:** Ist auch die neueste Aufnahme einer Kamera älter als die Frist, geht vielleicht die Uhr des PCs vor, oder die Kamera war lange aus. Leere Dateien und unmögliche Aufnahmezeitpunkte zählen beim Prüfen der neuesten Aufnahme nicht mit. Uhr prüfen, dann mit `--allow-empty` wiederholen.
 - **Ordner fehlt, ist leer oder eine Verknüpfung:** Die Clips gelten weiter als bearbeitet, sonst würden sie nach dem Wiederverbinden der Platte neu ausgewertet.
 - **Frühere Kameras oder Adressen:** Die Kamera mit altem Namen und alter Adresse zusätzlich in `config.json` eintragen und den Aufruf wiederholen, oder die Dateien von Hand löschen.
 
 **Von Hand bestätigte oder korrigierte Clips bleiben**, auch wenn sie älter als die Frist sind, samt Bildausschnitten, Erkennungen und Kennzeichendaten dieses Clips (Main- und Sub-Stream). Probelauf und Löschen nennen ihre Zahl. Ausgenommen sind Clips, in denen nur Fehlalarme markiert wurden. Wer auch bestätigte Clips löschen will, nennt zusätzlich `labels`; dann verschwinden die alten Korrekturen ebenfalls. Ist `labels.db` nicht lesbar, wird nichts gelöscht.
 
-`detect.py` und `plates_scan.py` vorher beenden. `events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
+`detect.py` und `plates_scan.py` vorher beenden. Gleichzeitige Korrekturen speichert der Viewer nacheinander. Ist die Ablage durch Cleanup gesperrt, wartet er drei Sekunden und meldet dann einen Fehler. Bei einer Fehlermeldung nach dem Aufräumen erneut speichern. Die Datei `.labels.guard` bleibt liegen, die Sperre endet auch bei einem Prozessabbruch. Auf einer Freigabe müssen Dateisperren über alle beteiligten Rechner hinweg funktionieren.
+
+`events` und `plates` ohne `videos` löscht nur die Ergebnisse; noch vorhandene Clips gelten weiter als bearbeitet.
 
 ## Tests
 
@@ -334,7 +352,8 @@ Alle Schritte sind fortsetzbar (`done.txt` bzw. vorhandene Dateien werden übers
 - `fetch_clips.py` lädt weiter, wenn ein Tag oder Clip scheitert, nennt am Ende, was fehlt, und endet dann (ebenso nach `Ctrl+C`) mit Rückgabecode 1. Auf Clips, die gerade erst enden, wartet es wie der Downloader. Je Kamera und Stream läuft es nur einmal. Es hört auf, bevor der Datenträger voll ist (200 MB Reserve).
 - Defekte oder unvollständige Clips meldet `detect.py` bzw. `plates_scan.py` als `FEHLER`; sie bleiben offen und werden nach erneutem Laden oder beim nächsten Start wieder versucht. Fehlt der Eingabeordner, melden sie das (Rückgabecode 1). Bei voller Platte bricht der Durchlauf ab; mit `--watch` geht es danach weiter.
 - Je Ausgabeordner läuft nur eine Erkennung (Sperrdatei `.detect.lock`, `.plates.lock`). `--redo-persons` darf neben `--watch` laufen.
-- `--redo-persons` ersetzt nur die Klassen aus `--classes`; frühere Erkennungen anderer Klassen bleiben im Viewer. Ein späterer Lauf mit weiteren Klassen wertet dieselben Clips erneut aus.
+- `--redo-persons` ersetzt nur die Klassen aus `--classes`; frühere Erkennungen anderer Klassen bleiben im Viewer. Neue Abschlüsse erfassen die Klassen je Dateigröße. Fehlen angeforderte Klassen für die aktuelle Größe, holt auch der normale Lauf sie nach. Ältere Abschlüsse ohne Größenfeld in `done_v2.txt` gelten wie bisher.
+- Viewer und `--from-events` verwenden je Klasse die letzte abgeschlossene Auswertung, auch wenn sie keine Treffer hatte. Beim Umstieg bleiben ältere Ergebnisse bis zum neuen Abschluss sichtbar. Für Kennzeichen ordnet der Viewer Einträge ohne Kameranamen der eingestellten Standardkamera zu.
 - `detect.py` schreibt seine Meldungen zusätzlich nach `<ausgabeordner>/detect.log`; daran erkennt der Viewer, ob die Erkennung läuft.
 - `plates_scan.py --camera` funktioniert mit mehreren Kameras: die Kamera steht in jeder Zeile und in `done.txt`. Alte `done.txt`-Einträge ohne Kamera gelten für alle Kameras.
 
@@ -350,11 +369,15 @@ Kleine Web-App (Flask) zum Durchsehen der erkannten **Personen**, **Räder** und
 - Drilldown: Jahre → Monate → Tage → Stunden → Detail mit Video, Bildausschnitten, Kennzeichen; Start ist der aktuelle Tag. Jede Zeile hat einen Zeitstreifen (Monate/Tage/Stunden), ein Klick auf ein Fach springt direkt dorthin
 - Personenzahl auf den Karten: `2` = zwei Spuren, gleichzeitig im Bild; `1–3` = höchstens eine gleichzeitig, aber drei Spuren (eine Person bekommt nach Verdeckung oft eine neue Spur)
 - Nachklassifikation im Detail: Klasse korrigieren (Person, Fahrrad, Auto, LKW/Transporter, Bus, Motorrad, Tier, Fehlalarm), bestätigen, Fahrzeug aus der Watchlist zuordnen oder Kennzeichen von Hand eintragen (danach per Suche auffindbar). Tasten: `B` bestätigen, `F` Fehlalarm, `P` Person, `R` Fahrrad, `A` Auto, `L` LKW, `T` Tier. Für stehende Fehlalarme (z. B. Gartenstuhl als „Person“) gibt es eine Regel „alle stehenden Erkennungen dieser Klasse an dieser Stelle“. Filter „Prüfung“: Alle / Offen / Geprüft / Fehlalarme
-- Unsichere Erkennungen (Prüfstufe mit YOLO11m nicht bestätigt, sehr schwache oder sehr kurze Spuren) sind ausgeblendet und unter „Fehlalarme“ mit Badge „unsicher“ zu sehen; nachgeprüfte Spuren tragen „geprüft“
-- Lässt sich eine Korrektur nicht speichern, bleibt ein Hinweis mit Link zum Ereignis stehen, auch nach dem Weiterblättern. In der Fahrzeugliste speichert die Tastatur erst mit `Enter` oder beim Verlassen
-- Korrekturen liegen in `downloads/detections/labels.db` (SQLite); die Erkennungsdateien bleiben unverändert
+- Unsichere Erkennungen (Prüfstufe mit YOLO11m nicht bestätigt, sehr schwache oder sehr kurze Spuren) sind ausgeblendet und unter „Fehlalarme“ mit Badge „unsicher“ zu sehen. Auch diese Treffer lassen sich im Zeitstreifen anklicken. Nachgeprüfte Spuren tragen „geprüft“
+- Bei ungültigen Spur- oder Statusdaten meldet der Viewer Datei und Zeile in der Konsole. Die übrigen Spuren und Aufträge bleiben sichtbar.
+- Bei mehreren Aufnahmen derselben Sekunde oder gleich weit entfernten Sub-Clips zeigt der Viewer die Main-Lesung getrennt. Sonst gilt weiterhin der nächste Sub-Clip innerhalb von zehn Sekunden.
+- Lässt sich eine Korrektur nicht speichern, bleibt der Hinweis je Spur und Feld mit Link zum Ereignis stehen, bis dieses Feld gespeichert oder die Warnung ausgeblendet wird. In der Fahrzeugliste speichert die Tastatur erst mit `Enter` oder beim Verlassen
+- Korrekturen liegen in `<det-dir>/labels.db` (SQLite). Sie gelten für die angezeigte Auswertung und gehen nur bei eindeutiger Zuordnung auf eine neue Spur über. Sonst bleibt die alte korrigierte Spur sichtbar. Hat sich die Auswertung vor dem Speichern geändert, die Ansicht neu laden und die Spur prüfen. Die Erkennungsdateien bleiben unverändert.
 - Responsiv (Handy: Detail als Vollbild), Zustand im URL-Hash (Zurück-Taste, Lesezeichen), Aktualisierung alle 60 s
 - Download-Fortschritt: Karte je laufendem `fetch_clips.py` (geladen/erkannt, MB/s, Restzeit, aktueller Clip, Erkennung aktiv?, fehlgeschlagene Clips und Tage) und je Tag in der Tagesübersicht; Tage ohne Ereignisse erscheinen ebenfalls (Zeitverlauf lückenlos)
+  - Neue Statusdateien enthalten pro Tag die geladenen Dateinamen (`files`). Die Anzeige zählt nur ausgewählte, noch vorhandene Clips mit passender Größe als erkannt. Bei alten Statusdateien gilt die Tageszählung, bei alten Abschlüssen ohne Größe der Dateiname. Auch bei gleicher Startzeit werden die Bytes je Aufnahme gezählt.
+  - Bleibt die Statusdatei unter Windows gesperrt, meldet der Downloader das beim Abschluss. Die Anzeige kann dann veraltet sein.
 - Darstellung: System / Hell (Sonne) / Dunkel (Mond), wird im Browser gemerkt
 
 ## Installation & Start
@@ -405,8 +428,10 @@ In den `done`-Dateien stehen je Zeile, durch Tabulator getrennt (ältere Einträ
 | Datei | Felder |
 |---|---|
 | `<kamera>/done.txt` | Clip, Dateigröße |
-| `<kamera>/done_v2.txt` | Clip, ausgewertete Klassen, Zeitpunkt |
+| `<kamera>/done_v2.txt` | Clip, ausgewertete Klassen, Zeitpunkt, Dateigröße |
 | `plates/done.txt` | Clip, Kamera, Dateigröße, Zeitpunkt |
+
+Jede fertige Zeile endet mit einem Zeilenumbruch. Bei beschädigten Feldern oder einer abgebrochenen Zeile nennen die Programme Datei und Zeile. Der Viewer verwendet den letzten gültigen Stand. Die Auswertung kann den betroffenen Clip erneut bearbeiten. Cleanup lässt beschädigte Zeilen stehen und meldet sie.
 
 Der Zeitpunkt steht als `at` auch in den Zeilen dieser Auswertung; Zeilen mit einem anderen sind durch eine neuere ersetzt. Fehlen in `done_v2.txt` die Klassen (ältere Einträge), gelten nur Klassen als ersetzt, zu denen es neue Zeilen gibt; alte Personen ohne neue Entsprechung erscheinen als „unsicher“.
 

@@ -116,6 +116,7 @@ async def query_days(
     problems: list[str],
     cam_name: str,
     progress: bool,
+    uncertain: set | None = None,
 ) -> list:
     """Aufnahmen tagesweise abfragen (API-Limit: ~200 Ergebnisse pro Abfrage).
 
@@ -131,6 +132,8 @@ async def query_days(
             vods.extend(found)
             ok = True
             if problem:
+                if uncertain is not None:
+                    uncertain.update(v.start_time.date() for v in found)
                 print(f"  WARNUNG: {d_start:%Y-%m-%d}: {problem}")
                 problems.append(f"{cam_name}: {d_start:%Y-%m-%d} {problem}")
         except CAMERA_ERRORS as e:
@@ -262,8 +265,9 @@ async def download_camera(
         print(f"{'='*60}")
 
         day_ranges = _day_ranges(start, end)
+        uncertain = set()
         all_vod_files = await query_days(
-            host, channel, day_ranges, None, problems, cam_name, progress=len(day_ranges) > 1,
+            host, channel, day_ranges, None, problems, cam_name, progress=len(day_ranges) > 1, uncertain=uncertain,
         )
 
         if not all_vod_files:
@@ -283,12 +287,16 @@ async def download_camera(
         target = camera_dir(output_dir, cam_name, host_ip, stream)
         remove_old_parts(target)
 
-        async def list_again(day) -> list[tuple]:
-            ranges = [r for r in day_ranges if r[0].date() == day]
-            return clip_files(await query_days(host, channel, ranges, None, problems, cam_name, progress=False), target)
+        async def list_again(day):
+            start = datetime(day.year, day.month, day.day)
+            return await list_vods(host, channel, start, start.replace(hour=23, minute=59, second=59))
 
         idx = 0
-        async for vod_file, filepath in late_clips_last(clip_files(all_vod_files, target), list_again, lambda: _shutdown):
+        files = clip_files(all_vod_files, target, f"{stream}:{channel}", uncertain=uncertain)
+        async for vod_file, filepath in late_clips_last(files, list_again, lambda: _shutdown):
+            if filepath is None:
+                problems.append(f"{cam_name}: Nachabfrage für {vod_file.start_time} fehlgeschlagen")
+                continue
             idx += 1
             if _shutdown:
                 print("\n  Abbruch durch Benutzer.")

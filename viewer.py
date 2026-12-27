@@ -26,6 +26,7 @@ import socket
 import sqlite3
 import sys
 import threading
+import time
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -34,7 +35,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory
 
-from clip_common import jsonl_rows, read_config, read_done
+from clip_common import check_viewer, done_size, jsonl_rows, lock_file, read_config, read_done, sub_versions, superseded
 from timelapse import FILENAME_RE, parse_video_start
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -171,22 +172,65 @@ def video_dir(camera: str, stream: str) -> Path | None:
     return None
 
 
-def video_url(camera: str, date: str, name: str) -> str | None:
+def video_url(camera: str, date: str, name: str, *, main_only=False) -> str | None:
     """Sub-Clip bevorzugt (H.264, läuft im Browser); sonst Main-Clip."""
-    for stream in ("sub", "main"):
+    for stream in (("main",) if main_only else ("sub", "main")):
         d = video_dir(camera, stream)
         if d and (d / date / name).exists():
             return quote(f"/video/{camera}/{stream}/{date}/{name}")
     return None
 
 
+def number(value, limit=1e15):
+    return type(value) in (float, int) and 0 <= value <= limit
 
+
+def valid_track(tr: dict) -> bool:
+    """Nur die fehlerhafte Spur verwerfen, bevor sie in Zuordnung und Summen eingeht."""
+    if not isinstance(tr.get("video"), str) or not isinstance(tr.get("cls"), str) or type(tr.get("track")) != int:
+        return False
+    video = Path(tr["video"])
+    start = parse_video_start(video)
+    if not start or type(tr.get("v", 1)) != int or tr["video"] not in (
+            video.name, f"{start:%Y-%m-%d}/{video.name}"):
+        return False
+    if any(tr.get(k) is not None and not isinstance(tr[k], str) for k in ("at", "camera", "crop", "veh_jpg")):
+        return False
+    if tr.get("at"):
+        datetime.fromisoformat(tr["at"])
+    if tr.get("crop") and not IMAGE_RE.fullmatch(tr["crop"]):
+        return False
+    if any(not number(tr.get(k, 0), 1) for k in ("max_area", "conf_track", "max_conf")):
+        return False
+    if any(not number(tr.get(k, 0)) for k in ("n", "t_first", "t_last", "best_t")):
+        return False
+    first = tr.get("t_first", 0)
+    if tr.get("t_last", first) < first or tr.get("path") is not None and not number(tr["path"]):
+        return False
+    start + timedelta(seconds=first)     # Datum muss auch nach dem Versatz darstellbar sein
+    if tr.get("verify") is not None and not isinstance(tr["verify"], dict):
+        return False
+    box = tr.get("box")
+    if box is not None and (not isinstance(box, list) or len(box) != 4 or not all(number(x, 1) for x in box)):
+        return False
+    for p in tr.get("traj") or []:
+        if not isinstance(p, list) or len(p) < 5 or not all(number(x) for x in p):
+            return False
+    reads = tr.get("reads", [])
+    return isinstance(reads, list) and all(isinstance(r, dict) and isinstance(r.get("text"), str)
+                                          and number(r.get("conf", 0), 1) for r in reads)
 
 
 def iter_jsonl(path: Path):
-    """Lesbare Zeilen; eine unlesbare ist beschädigt oder wird gerade geschrieben."""
     if path.exists():
-        yield from filter(None, jsonl_rows(path))
+        for i, tr in jsonl_rows(path, numbered=True):
+            try:
+                if tr and valid_track(tr):
+                    yield tr
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass
+            print(f"Hinweis: ungültige Spur in {path}, Zeile {i} übersprungen", flush=True)
 
 
 def plate_summary(reads: list[dict], watchlist: list[dict]) -> dict | None:
@@ -263,6 +307,7 @@ def track_entry(camera: str, tr: dict, key: str) -> dict:
     version = f"?{quote(str(tr['at']))}" if tr.get("at") else ""
     return {
         "key": key,
+        "version": tr.get("at") or f"v{tr.get('v', 1)}",
         "kind": kind,
         "cls": cls,
         "orig_cls": cls,
@@ -285,20 +330,8 @@ def track_entry(camera: str, tr: dict, key: str) -> dict:
     }
 
 
-OLD = "@v1"                 # Zusatz am Schlüssel alter Spuren, deren Nummer die Neuauswertung wieder benutzt
-
-
-def read_done_v2(path: Path) -> tuple[dict[str, set | None], dict[tuple[str, str], str]]:
-    """done_v2.txt: (Clip -> neu ausgewertete Arten; None = alter Eintrag ohne diese Angabe,
-    (Clip, Art) -> Zeitpunkt der letzten Auswertung, soweit er dabeisteht)."""
-    out: dict[str, set | None] = {}
-    latest: dict[tuple[str, str], str] = {}
-    for rel, *more in read_done(path):
-        known = {g for g in (more or [""])[0].split(",") if g}
-        out[rel] = (out.get(rel) or set()) | known or None
-        for kind in known if len(more) > 1 else ():
-            latest[rel, kind] = more[1]
-    return out, latest
+def original_key(key: str) -> str:
+    return re.sub(r"@v[0-9]+$", "", key)
 
 
 def outdated(tr: dict, at: str | None) -> bool:
@@ -330,25 +363,27 @@ def same_place(old: dict, new: dict) -> bool:
     p = min(new.get("traj") or [], key=lambda p: abs(p[0] - best_t), default=None)
     if p and abs(p[0] - best_t) <= 1:
         return iou(box, p[1:5]) >= SAME_IOU
-    if new.get("box") and max(old.get("path", 0), new.get("path", 0)) < MOVING_MIN_PATH:
+    if new.get("box") and max(old.get("path") or 0, new.get("path") or 0) < MOVING_MIN_PATH:
         return iou(box, new["box"]) >= SAME_IOU
     return True
 
 
 def successor(old: dict, new: dict) -> str | None:
     """Schlüssel der neuen Spur, die dasselbe Objekt zeigt wie die alte."""
-    cands = [(ov, key) for key, tr in new.items() if tr.get("cls") == old.get("cls")
-             and (ov := time_overlap(old, tr)) > 0 and same_place(old, tr)]
-    return max(cands)[1] if cands else None
+    cands = [key for key, tr in new.items() if tr.get("cls") == old.get("cls")
+             and time_overlap(old, tr) > 0 and same_place(old, tr)]
+    return cands[0] if len(cands) == 1 else None
 
 
 def redone_at(cam_dir: Path, tr: dict) -> str | None:
     """Wann eine neu ausgewertete Spur entstand (ältere Zeilen: Änderungszeit des Bildausschnitts)."""
     if tr.get("at"):
         return tr["at"]
+    if not tr.get("crop"):
+        return None
     try:
         mtime = (cam_dir / "crops" / tr["crop"]).stat().st_mtime
-    except (KeyError, OSError):
+    except OSError:
         return None
     return datetime.fromtimestamp(mtime).isoformat(timespec="seconds")
 
@@ -436,16 +471,34 @@ def build_events() -> dict:
     det_dir: Path = CFG["det_dir"]
     watchlist = load_watchlist()
     events: dict[str, dict] = {}
-    reused: dict[str, str | None] = {}
+    versions = defaultdict(list)
+
+    def remember(entry, tr, *, current=False, folder=None):
+        """Historie je Spurnummer. Nur die Anzeige braucht laufende Nummern."""
+        key = entry["key"]
+        history = versions[key]
+        if history:
+            entry["key"] += f"@v{len(history)}"
+        at = redone_at(folder, tr) if folder else tr.get("at")
+        history.append((entry["key"], entry["version"], at, current))
+
+    ambiguous = set()                     # Mehrfachaufnahme je Kamera und Sekunde
     sub_rows: dict[str, dict] = {}          # Zeilen der sichtbaren Sub-Spuren
+
+    def mark_multiple(camera, rel):
+        name = rel.rsplit("/", 1)[-1]
+        if name[19:20] == "_":
+            ambiguous.add((camera, name[:19]))
 
     def event(camera: str, start: datetime, name: str, source: str) -> dict:
         eid = f"{camera}/{Path(name).stem}"
+        if source == "main" and eid in events and events[eid]["source"] == "sub":
+            eid += "@main"
         if eid not in events:
             events[eid] = {
                 "id": eid, "camera": camera, "clip_start": start, "source": source,
                 "file": name,
-                "video": video_url(camera, start.strftime("%Y-%m-%d"), name),
+                "video": video_url(camera, start.strftime("%Y-%m-%d"), name, main_only=source == "main"),
                 "tracks": [], "hidden": [],
             }
         return events[eid]
@@ -454,13 +507,17 @@ def build_events() -> dict:
     # kann ein Clip zweimal in der Datei stehen). Clips in done_v2.txt wurden neu ausgewertet.
     for cam_dir in sorted(p for p in det_dir.iterdir() if p.is_dir() and p.name != "plates"):
         camera = cam_dir.name
-        done_v2, latest = read_done_v2(cam_dir / "done_v2.txt")
+        done_v2, latest, completed = sub_versions(cam_dir)
+        for rel in completed:
+            mark_multiple(camera, rel)
         # Clip -> (alte Spuren, Spuren im Format v2, davon durch eine weitere Auswertung ersetzte)
         clips: dict[str, tuple[dict, dict, dict]] = {}
         for tr in iter_jsonl(cam_dir / "events.jsonl"):
             rel, v2 = tr.get("video", ""), tr.get("v", 1) >= 2
-            i = 2 if v2 and outdated(tr, latest.get((rel, kind_of(tr.get("cls", "?"))))) else int(v2)
-            clips.setdefault(rel, ({}, {}, {}))[i][track_key(camera, tr)] = tr
+            mark_multiple(camera, rel)
+            i = 2 if v2 and superseded(tr, kind_of(tr["cls"]), latest, completed) else int(v2)
+            key = track_key(camera, tr)
+            clips.setdefault(rel, ({}, {}, {}))[i][(key, tr.get("at")) if i == 2 else key] = tr
         for rel, (old, new, replaced) in clips.items():
             start = parse_video_start(Path(rel))
             if start is None:
@@ -470,21 +527,21 @@ def build_events() -> dict:
                 old, gone = split_old(old, new, done_v2[rel])
             elif old:
                 new = {}        # Neuauswertung noch nicht abgeschlossen
-            gone.update(replaced)
+            history = list(gone.items()) + [(key, tr) for (key, _at), tr in replaced.items()]
             ev = event(camera, start, Path(rel).name, "sub")
             sub_rows.update({**old, **new})
+            reused = {k for k, _ in history}
             for key, tr in {**old, **new}.items():
                 entry = track_entry(camera, tr, key)
+                remember(entry, tr, current=True, folder=cam_dir if key in reused else None)
                 if key in old and rel in done_v2 and done_v2[rel] is None and entry["kind"] == "person":
                     entry["weak"] = entry["weak"] or "alte Erkennung, bei der Neuauswertung nicht wiedergefunden"
                 ev["tracks"].append(entry)
-            for key, tr in gone.items():
+            for key, tr in history:
                 entry = track_entry(camera, tr, key)
-                if key in new:
-                    entry["key"] = key + OLD
-                    reused[key] = redone_at(cam_dir, new[key])
-                    if new[key].get("crop") == tr.get("crop"):
-                        entry["crop"] = None        # Datei zeigt inzwischen die neue Spur
+                remember(entry, tr)
+                if key in new and new[key].get("crop") == tr.get("crop"):
+                    entry["crop"] = None        # Datei zeigt inzwischen die neue Spur
                 ev["hidden"].append((entry, successor(tr, new), False))
 
     # Kennzeichen (Main-Stream) zuordnen; ohne passenden Sub-Clip eigenes Ereignis
@@ -492,13 +549,26 @@ def build_events() -> dict:
     for ev in events.values():
         by_cam_time[ev["camera"]].append(ev)
     mains: dict[str, tuple[dict, list]] = {}
-    latest = {(name, (more or [""])[0]): more[2] for name, *more in read_done(det_dir / "plates" / "done.txt")
-              if len(more) > 2}
+
+    def main_id(tr):
+        return tr.get("camera") or CFG["plates_camera"], tr["video"]
+
+    latest = {}
+    for name, *more in read_done(det_dir / "plates" / "done.txt", plates=True):
+        cam = (more and more[0]) or CFG["plates_camera"]
+        mark_multiple(cam, name)
+        if len(more) == 3:
+            latest[cam, name] = more[2]
     current: dict[str, dict] = {}
-    replaced: dict[str, dict] = {}
+    replaced: dict[tuple, dict] = {}
     for tr in iter_jsonl(det_dir / "plates" / "tracks.jsonl"):
-        rows = replaced if outdated(tr, latest.get((tr.get("video"), tr.get("camera") or ""))) else current
-        rows[track_key(plates_prefix(tr), tr)] = tr
+        cam, name = main_id(tr)
+        mark_multiple(cam, name)
+        key = track_key(plates_prefix(tr), tr)
+        if outdated(tr, latest.get((cam, name))):
+            replaced[key, tr.get("at")] = tr
+        else:
+            current[key] = tr
     main_events: dict[tuple, dict] = {}         # (Kamera, Clip) -> Ereignis, in dem dessen Spuren stehen
 
     def main_entry(key: str, tr: dict) -> dict:
@@ -507,10 +577,19 @@ def build_events() -> dict:
         entry["plate"] = plate_summary(tr.get("reads", []), watchlist)
         return entry
 
+    # Lokale Nummern (_2 usw.) haben in beiden Streams keine gemeinsame Bedeutung.
     def sub_event(camera: str, start: datetime) -> dict | None:
-        """Ereignis des Sub-Clips, der zur selben Zeit begann."""
-        ev = min(by_cam_time[camera], key=lambda e: abs(e["clip_start"] - start), default=None)
-        return ev if ev and abs((ev["clip_start"] - start).total_seconds()) <= MATCH_TOLERANCE_S else None
+        """Nur einen eindeutig nächsten Sub-Clip innerhalb der Toleranz übernehmen."""
+        if (camera, start.strftime("%Y-%m-%d_%H-%M-%S")) in ambiguous:
+            return None
+        best, distance = None, MATCH_TOLERANCE_S + 1
+        for ev in by_cam_time[camera]:
+            delta = abs((ev["clip_start"] - start).total_seconds())
+            if delta < distance:
+                best, distance = ev, delta
+            elif delta == distance:
+                best = None
+        return best if best and (camera, best["file"][:19]) not in ambiguous else None
 
     for key, tr in current.items():
         start = parse_video_start(Path(tr.get("video", "")))
@@ -518,6 +597,7 @@ def build_events() -> dict:
             continue
         plates_cam = tr.get("camera") or CFG["plates_camera"]
         entry = main_entry(key, tr)
+        remember(entry, tr, current=True)
         ev = sub_event(plates_cam, start)
         if ev:
             offset = (start - ev["clip_start"]).total_seconds()
@@ -525,22 +605,20 @@ def build_events() -> dict:
         else:
             ev = event(plates_cam, start, Path(tr["video"]).name, "main")
             ev["tracks"].append(entry)
-        main_events[tr.get("camera"), tr["video"]] = ev
+        main_events[main_id(tr)] = ev
     for ev, tracks in mains.values():
         assign_main_tracks(ev, tracks, sub_rows)
     # Von einer neuen Auswertung desselben Main-Clips ersetzt: nur noch wichtig, falls dort korrigiert wurde
-    for key, tr in replaced.items():
+    for (key, _at), tr in replaced.items():
         start, plates_cam = parse_video_start(Path(tr["video"])), tr.get("camera") or CFG["plates_camera"]
         if start is None:
             continue
-        ev = main_events.get((tr.get("camera"), tr["video"])) or sub_event(plates_cam, start) \
+        ev = main_events.get(main_id(tr)) or sub_event(plates_cam, start) \
             or event(plates_cam, start, Path(tr["video"]).name, "main")
         entry = main_entry(key, tr)
-        if key in current:
-            entry["key"] = key + OLD
-            reused[key] = redone_at(det_dir, current[key])
+        remember(entry, tr)
         target = successor(tr, {k: t for k, t in current.items()
-                                if (t.get("camera"), t["video"]) == (tr.get("camera"), tr["video"])})
+                                if main_id(t) == main_id(tr)})
         in_sub = {m["key"]: into for m, into, main in ev["hidden"] if main}
         ev["hidden"].append((entry, in_sub.get(target, target), target in in_sub))
 
@@ -554,7 +632,7 @@ def build_events() -> dict:
         "events": out,
         # nur intern (siehe PRIVATE):
         "hidden": {eid: ev for eid, ev in events.items() if ev["hidden"]},
-        "reused": reused,
+        "versions": versions,
     }
 
 
@@ -574,6 +652,15 @@ CREATE TABLE IF NOT EXISTS labels (
     note     TEXT,
     updated  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS label_versions (
+    key TEXT PRIMARY KEY, version TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS label_deleted AFTER DELETE ON labels BEGIN
+    DELETE FROM label_versions WHERE key = OLD.key;
+END;
+CREATE TRIGGER IF NOT EXISTS label_moved AFTER UPDATE OF key ON labels BEGIN
+    UPDATE label_versions SET key = NEW.key WHERE key = OLD.key;
+END;
 CREATE TABLE IF NOT EXISTS rules (  -- Fehlalarm-Regel für stehende Objekte an einer Stelle
     id       INTEGER PRIMARY KEY,
     camera   TEXT NOT NULL,
@@ -593,14 +680,28 @@ def db() -> sqlite3.Connection:
     return con
 
 
+def register_viewer() -> None:
+    check_viewer(CFG["output_dir"], CFG["det_dir"], CFG["plates_camera"], register=True)
+
+
 def init_db() -> None:
-    with db() as con:
-        con.execute("PRAGMA journal_mode=WAL")
-        con.executescript(SCHEMA)
+    root = CFG["output_dir"]
+    root.mkdir(parents=True, exist_ok=True)
+    guard = lock_file(root / ".labels.guard")
+    if guard is None:
+        raise OSError("Ablage gesperrt, bitte nach dem Aufräumen erneut starten.")
+    with guard:
+        register_viewer()
+        with db() as con:
+            # Auch über Netzlaufwerke nutzbar, ohne gemeinsam genutzten WAL-Speicher.
+            con.execute("PRAGMA journal_mode=DELETE")
+            con.executescript(SCHEMA)
 
 
 def read_labels(con: sqlite3.Connection) -> dict:
-    return {r["key"]: dict(r) for r in con.execute("SELECT * FROM labels")}
+    return {r["key"]: dict(r) for r in con.execute("""
+        SELECT l.*, v.version FROM labels l LEFT JOIN label_versions v
+        ON l.key = v.key AND l.updated = v.updated""")}
 
 
 def read_rules(con: sqlite3.Connection) -> list[dict]:
@@ -668,7 +769,7 @@ def labeled_track(camera: str, t: dict, labels: dict, rules: list, watchlist: li
     return t
 
 
-PRIVATE = ("hidden", "reused")      # Teile von build_events(), die nicht ausgeliefert werden
+PRIVATE = ("hidden", "versions")      # Teile von build_events(), die nicht ausgeliefert werden
 LABEL_FIELDS = ("cls", "vehicle", "plate", "note")
 
 
@@ -677,12 +778,29 @@ def resolve_labels(base: dict, labels: dict) -> tuple[dict, dict, set]:
 
     Rückgabe: wirksame Korrektur je Schlüssel, Datenbankschlüssel, aus denen sie stammt, und die
     ersetzten Spuren, die mit ihrer Korrektur selbst sichtbar bleiben müssen (nichts geht verloren)."""
-    labels = dict(labels)
-    sources = {k: [k] for k in labels}
-    for key, redone in base["reused"].items():
-        # Dieselbe Spurnummer vor und nach der Neuauswertung: das Datum entscheidet, wem die Korrektur gilt
-        if key in labels and key + OLD not in labels and redone and labels[key]["updated"] < redone:
-            labels[key + OLD], sources[key + OLD] = labels.pop(key), sources.pop(key)
+    stored, labels, sources = labels, {}, {}
+    for key, lab in stored.items():
+        root = original_key(key)
+        history = base["versions"].get(root, [])
+        display = key
+        if lab.get("version"):
+            display = next((k for k, version, _, _ in history if version == lab["version"]), None)
+            if display is None:
+                continue       # diese Auswertung liegt nicht mehr vor
+        elif len(history) > 1:
+            # Alte Datenbanken: @v1 war die ersetzte Spur. Nur bei fehlender Versionsangabe
+            # den Zeitpunkt schätzen, mit der Auflösung der damaligen Uhr.
+            ordered = sorted(history, key=lambda row: row[3])
+            if key == root:
+                if root + "@v1" in stored:
+                    ordered = ordered[1:]
+                display = ordered[0][0]
+                for k, _version, at, _current in ordered:
+                    if not at or at[:len(lab["updated"])] <= lab["updated"]:
+                        display = k
+            elif key == root + "@v1":
+                display = ordered[0][0]
+        labels[display], sources[display] = lab, [key]
     active, shown = dict(labels), set()
     for ev in base["hidden"].values():
         for entry, target, main in ev["hidden"]:
@@ -727,15 +845,22 @@ def apply_labels(base: dict, labels: dict, rules: list) -> dict:
 
 _cache = {"key": None, "base": None, "lv": None, "data": None, "index": {}}
 _cache_lock = threading.Lock()
+_save_lock = threading.Lock()
 
 
 def cache_key() -> tuple:
     det_dir: Path = CFG["det_dir"]
     files = [WATCHLIST_FILE, det_dir / "plates" / "tracks.jsonl"]
     files += [p / name for p in det_dir.iterdir() if p.is_dir() for name in ("events.jsonl", "done_v2.txt", "done.txt")]
-    # Videos tauchen nach und nach auf -> grob mit einbeziehen (Minutentakt)
-    return tuple((str(f), f.stat().st_mtime_ns if f.exists() else 0) for f in files) + (
-        int(datetime.now().timestamp() // 60),)
+    def stamp(path):
+        try:
+            st = path.stat()
+            return str(path), st.st_mtime_ns, st.st_size
+        except FileNotFoundError:
+            return str(path), 0, 0
+
+    # Anhängen kann unter Windows denselben Zeitstempel behalten.
+    return tuple(map(stamp, files)) + (int(datetime.now().timestamp() // 60),)
 
 
 def get_events() -> dict:
@@ -872,7 +997,22 @@ def api_label():
 
     Nicht mitgeschickte Felder bleiben, wie sie sind; null oder "" leert ein Feld."""
     body = json_body()
+    # Nur Schreibzugriffe einreihen. Beim Warten auf Cleanup bleibt der Cache frei.
+    end = time.monotonic() + 3
+    with _save_lock:
+        while (guard := lock_file(CFG["output_dir"] / ".labels.guard")) is None:
+            if time.monotonic() >= end:
+                abort(409, "Ablage gesperrt. Korrektur nicht gespeichert, bitte erneut versuchen.")
+            time.sleep(0.05)
+        with guard:
+            register_viewer()
+            return save_label(body)
+
+
+def save_label(body: dict):
     camera, event_id, t = find_track(str(body.get("key", "")))
+    if "version" in body and body["version"] != t["version"]:
+        abort(409, "Die Erkennung hat sich geändert. Bitte neu laden.")
     key, base = t["key"], _cache["base"]
     with db() as con:
         con.execute("BEGIN IMMEDIATE")      # lesen, ändern, schreiben ohne Zugriff dazwischen
@@ -899,16 +1039,21 @@ def api_label():
             used = sources.get(key, [])
             if key in labels and key not in used:
                 # Unter diesem Schlüssel liegt die Korrektur einer ersetzten Spur gleicher Nummer: behalten
-                con.execute("UPDATE labels SET key = ? WHERE key = ?", (key + OLD, key))
+                root = original_key(key)
+                n = 1
+                while f"{root}@v{n}" in labels:
+                    n += 1
+                con.execute("UPDATE labels SET key = ? WHERE key = ?", (f"{root}@v{n}", key))
             # Die übertragenen Korrekturen stecken jetzt vollständig in der neuen Zeile
             con.executemany("DELETE FROM labels WHERE key = ?", [(k,) for k in used if k != key])
+            updated = datetime.now().isoformat(timespec="milliseconds")
             con.execute(
                 """INSERT INTO labels (key, camera, video, orig_cls, cls, vehicle, plate, note, updated)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(key) DO UPDATE SET cls=excluded.cls, vehicle=excluded.vehicle,
                        plate=excluded.plate, note=excluded.note, updated=excluded.updated""",
-                (key, camera, event_id.split("/", 1)[1], t["orig_cls"], *(lab[f] for f in LABEL_FIELDS),
-                 datetime.now().isoformat(timespec="seconds")))
+                (key, camera, key.split("/")[1], t["orig_cls"], *(lab[f] for f in LABEL_FIELDS), updated))
+            con.execute("INSERT OR REPLACE INTO label_versions VALUES (?, ?, ?)", (key, t["version"], updated))
     return jsonify(changed_events({event_id}))
 
 
@@ -945,18 +1090,60 @@ def api_rule_delete(rule_id):
 STALE_S = 90   # ohne Lebenszeichen länger als das gilt ein laufender Download als "steht"
 
 
-def detected_per_day(path: Path, camera: str | None = None) -> dict[str, int]:
-    """done.txt -> Anzahl erledigter Clips je Datum (Format: siehe read_done).
-    camera: nur deren Clips; Zeilen ohne Kamera gehören zur --plates-camera."""
-    clips = set()
-    for name, *more in read_done(path):
-        m = FILENAME_RE.search(name)
-        if m and (camera is None or (more and more[0] or CFG["plates_camera"]) == camera):
-            clips.add((m.group(1), m.group(0)))
+def detected_per_day(path: Path, camera: str | None = None, *, folder=None, days=None) -> dict[str, int]:
+    """Je Clip nur den letzten Abschluss zählen. Alte Jobs kennen nur Tage, keine Dateiauswahl."""
+    broken = set()
+    rows = read_done(path, plates=camera is not None, broken=broken, camera=camera)
+    done = {}
+    for fields in rows:
+        if camera is not None and (len(fields) > 1 and fields[1] or CFG["plates_camera"]) != camera:
+            continue
+        done[fields[0]] = done_size(fields, 2 if camera is not None else 1)
+
+    selected = {name: day for day, d in (days or {}).items() for name in d.get("files", [])}
     out: dict[str, int] = defaultdict(int)
-    for date, _name in clips:
-        out[date] += 1
+    for name, size in done.items():
+        m = FILENAME_RE.search(name)
+        if not m or name in broken:
+            continue
+        date, filename = m.group(1), m.group(0)
+        day = selected.get(filename, date)
+        if days is not None:
+            if day not in days or ("files" in days[day] and filename not in selected) or folder is None:
+                continue
+            try:
+                actual = (folder / date / filename).stat().st_size
+            except OSError:
+                continue
+            if size is not None and size != actual:
+                continue
+        out[day] += 1
     return dict(out)
+
+
+COUNTERS = ("clips", "bytes", "done", "done_bytes", "failed", "recording", "list_failed")
+
+
+def valid_job(job) -> bool:
+    if not isinstance(job, dict) or job.get("stream") not in ("sub", "main"):
+        return False
+    cam = job.get("camera")
+    if not isinstance(cam, str) or not cam or Path(cam).name != cam or cam == "..":
+        return False
+    days, cur = job.get("days", {}), job.get("current")
+    if not isinstance(days, dict) or type(job.get("rate_bps", 0)) != int or not number(job.get("rate_bps", 0)):
+        return False
+    if cur is not None and (not isinstance(cur, dict) or not number(cur.get("received", 0))
+                            or not number(cur.get("size", 0))):
+        return False
+    for day, counts in days.items():
+        datetime.strptime(day, "%Y-%m-%d")
+        if not isinstance(counts, dict) or not all(number(counts.get(k, 0)) for k in COUNTERS):
+            return False
+        files = counts.get("files", [])
+        if not isinstance(files, list) or not all(isinstance(n, str) and FILENAME_RE.fullmatch(n) for n in files):
+            return False
+    return True
 
 
 def build_status() -> dict:
@@ -967,20 +1154,23 @@ def build_status() -> dict:
     for f in sorted(status_dir.glob("*.json")) if status_dir.is_dir() else []:
         try:
             job = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not valid_job(job):
+                raise ValueError
+            updated = datetime.fromisoformat(job.get("updated", job.get("started")))
+            age = (now - updated).total_seconds()
+        except (OSError, ValueError, TypeError, OverflowError) as e:
+            print(f"Hinweis: ungültiger Status in {f}, Zeile {getattr(e, 'lineno', 1)} übersprungen", flush=True)
             continue
-        updated = datetime.fromisoformat(job.get("updated", job.get("started")))
-        age = (now - updated).total_seconds()
         state = job.get("state", "?")
         if state in ("plan", "läuft") and age > STALE_S:
             state = "steht"
         days = job.get("days", {})
-        tot = {k: sum(d.get(k, 0) for d in days.values()) for k in ("clips", "bytes", "done", "done_bytes", "failed", "recording", "list_failed")}
-        if job.get("stream") == "sub":
-            det = detected_per_day(det_dir / job["camera"] / "done.txt")
-        else:
-            det = detected_per_day(det_dir / "plates" / "done.txt", job["camera"])
+        tot = {k: sum(d.get(k, 0) for d in days.values()) for k in COUNTERS}
+        cam, stream = job["camera"], job["stream"]
+        path = det_dir / (cam if stream == "sub" else "plates") / "done.txt"
+        det = detected_per_day(path, cam if stream == "main" else None, folder=video_dir(cam, stream), days=days)
         for d, v in days.items():
+            v.pop("files", None)
             v["detected"] = min(det.get(d, 0), v.get("done", 0))
         rate = job.get("rate_bps", 0) if state == "läuft" else 0
         cur = job.get("current")
@@ -1096,7 +1286,10 @@ def main():
             CFG["token"] = token
     logging.getLogger("werkzeug").addFilter(HideToken())
 
-    init_db()
+    try:
+        init_db()
+    except (OSError, sqlite3.Error) as e:
+        sys.exit(f"Fehler beim Öffnen der Korrekturen: {e}")
     data = get_events()
     print(f"Erkennungsdaten: {det_dir} (Korrekturen: {CFG['db_path'].name})")
     print(f"{len(data['events'])} Ereignisse von {', '.join(data['cameras']) or '-'}"

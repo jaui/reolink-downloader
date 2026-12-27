@@ -162,7 +162,7 @@ function bins(views, n, binOf) {
     if (w.np) p[b]++;
     if (w.nb) r[b]++;
     if (w.nv) v[b]++;
-    if (w.nx) x[b]++;
+    if (S.rv === "fp" || w.nx) x[b]++;
   }
   return { p, r, v, x };
 }
@@ -736,14 +736,14 @@ function mergeEvents(res) {
 }
 
 let saveQueue = Promise.resolve();
-const saveErrors = new Map();    // Track-Schlüssel -> { ev, text }: bleibt stehen, bis es klappt oder weggeklickt wird
+const saveErrors = new Map();    // Spur, Version und Feld -> { ev, key, text }: bleibt stehen, bis es klappt oder weggeklickt wird
 
 /** Hinweise des Servers und nicht gespeicherte Korrekturen (auch zu Ereignissen, die nicht mehr offen sind). */
 function renderWarnings() {
   const lines = (DATA?.warnings || []).map(esc);
   if (DATA && loadError) lines.push(`Anzeige nicht aktuell, Ereignisse nicht geladen: ${esc(loadError)} ${RETRY}`);
   for (const [key, x] of saveErrors) {
-    lines.push(`Nicht gespeichert: ${esc(x.text)} <button type="button" class="link" data-open="${esc(x.ev)}" data-key="${esc(key)}">anzeigen</button>
+    lines.push(`Nicht gespeichert: ${esc(x.text)} <button type="button" class="link" data-open="${esc(x.ev)}" data-key="${esc(x.key)}">anzeigen</button>
       <button type="button" class="link" data-dismiss="${esc(key)}">ausblenden</button>`);
   }
   const warn = $("#warnings");
@@ -754,7 +754,8 @@ function renderWarnings() {
 
 /** Speicherungen nacheinander ausführen, damit eine spätere nie eine frühere überholt.
  *  Das Ergebnis ist false, wenn nicht gespeichert wurde. */
-function reviewAction(t, fn, done = "") {
+function reviewAction(t, fn, field = "Regel", done = "") {
+  const id = JSON.stringify([t.key, t.version, field]);
   saving++;
   const evId = S.ev;
   const say = (text) => { const m = $("#rv-msg"); if (m && S.ev === evId && selKey === t.key) m.textContent = text; };
@@ -765,11 +766,12 @@ function reviewAction(t, fn, done = "") {
     saving--;
     saveCount++;
     if (res) {
-      saveErrors.delete(t.key);
+      saveErrors.delete(id);
+      if ([...saveErrors.values()].some((x) => x.key === t.key)) text = "Nicht alle Änderungen gespeichert";
       mergeEvents(res);
     } else {
       const e = BY_ID.get(evId);
-      saveErrors.set(t.key, { ev: evId, text: `${e ? `${fmtDate(e.date)} ${e.time} · ${e.camera} · ` : ""}${CLS[t.cls] || t.cls} (${text})` });
+      saveErrors.set(id, { ev: evId, key: t.key, text: `${e ? `${fmtDate(e.date)} ${e.time} · ${e.camera} · ` : ""}${CLS[t.cls] || t.cls} · ${field} (${text})` });
     }
     renderWarnings();
     flushDyn();
@@ -783,10 +785,11 @@ function reviewAction(t, fn, done = "") {
  *  sie bekommt den Track in dem Stand, den er nach den vorherigen Speicherungen hat. */
 function saveReview(t, patch) {
   const evId = S.ev;
+  const field = "plate" in patch ? "Kennzeichen" : "vehicle" in patch ? "Fahrzeug" : "Klasse";
   return reviewAction(t, () => {
     const cur = BY_ID.get(evId)?.tracks.find((x) => x.key === t.key) || t;
-    return postJson("/api/label", { key: t.key, ...(typeof patch === "function" ? patch(cur) : patch) });
-  }, "gespeichert");
+    return postJson("/api/label", { key: t.key, version: t.version, ...(typeof patch === "function" ? patch(cur) : patch) });
+  }, field, "gespeichert");
 }
 
 function bindReview(e, t) {
@@ -797,7 +800,7 @@ function bindReview(e, t) {
   });
   $("#rv-ok")?.addEventListener("click", () => saveReview(t, (x) => (
     { cls: x.cls === "fp" && x.review?.by === "rule" ? x.orig_cls : x.cls })));
-  $("#rv-reset")?.addEventListener("click", () => reviewAction(t, () => postJson("/api/label", { key: t.key, reset: true })));
+  $("#rv-reset")?.addEventListener("click", () => reviewAction(t, () => postJson("/api/label", { key: t.key, version: t.version, reset: true }), "Zurücksetzen"));
   bindVehicle(e, t);
   $("#rv-plate")?.addEventListener("change", (ev) => saveReview(t, { plate: ev.target.value.trim() || null }));
   $("#rv-plate")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.target.blur(); });

@@ -9,7 +9,7 @@ gibt es nicht: --older-than und --what müssen angegeben werden. --what ist eine
     plates   Stufe 2: Fahrzeug- und Kennzeichenbilder, Zeilen in detections/plates/tracks.jsonl, done-Einträge
     labels   von Hand gemachte Korrekturen in detections/labels.db (nicht wiederherstellbar)
 
-Berührt werden nur Dateien nach dem eigenen Namensschema im konfigurierten output_dir, und nur von Kameras
+Berührt werden nur Dateien nach dem eigenen Namensschema in der Aufnahme- und Erkennungsablage von Kameras
 aus config.json. Verknüpfungen (Links, Junctions) unterhalb davon werden nicht verfolgt. done-Einträge
 bleiben, solange der Clip noch da ist oder sein Ordner nicht durchsucht werden konnte, sonst würde er neu
 ausgewertet. Im Zweifel bleibt etwas liegen; das steht am Ende der Ausgabe, der Rückgabecode ist dann 1.
@@ -34,7 +34,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
-from clip_common import jsonl_rows, lock_folder, read_config, read_done
+from clip_common import check_viewer, done_fields, jsonl_rows, lock_file, lock_folder, read_config, read_done
 from timelapse import FILENAME_RE
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -104,10 +104,14 @@ def start_of(name: str) -> datetime | None:
 
 
 class Cleanup:
-    def __init__(self, root: Path, cameras: list[dict], cutoff: str, delete: bool, allow_empty: bool = False):
-        self.root, self.det, self.cutoff = root, root / "detections", cutoff
+    def __init__(self, root: Path, cameras: list[dict], cutoff: str, delete: bool, allow_empty: bool = False,
+                 det_dir: Path | None = None, plates_camera: str = "garage2"):
+        self.root, self.det, self.cutoff = root, det_dir or root / "detections", cutoff
         self.delete, self.allow_empty = delete, allow_empty
-        self.names = list(dict.fromkeys(c["name"] for c in cameras))
+        self.by_name = {c["name"].casefold(): c["name"] for c in cameras}
+        self.names = list(self.by_name.values())
+        self.plates_camera = self.camera(plates_camera)
+        self.require_db = det_dir is not None
         self.dirs: list[tuple[str, str, Path]] = []         # (Kamera, "" oder "_sub", Ordner): durchsucht
         self.unsure: dict[tuple[str, str], str] = {}        # (Kamera, "" oder "_sub") -> warum nicht durchsucht
         self.absent: dict[tuple[str, str], str] = {}        # dasselbe für Ordner, die fehlen oder leer sind
@@ -117,25 +121,50 @@ class Cleanup:
         self.unknown: Counter = Counter()                   # alte Daten je Kamera, die nicht in config.json steht
         self.kept: list[str] = []
         self.errors = 0
+        self.failed: set[str] = set()     # keine abhängigen Daten nach fehlgeschlagenem Umschreiben löschen
         self.folders = sorted(root.iterdir())
         self.configured = {os.path.normcase(f"{c['name']}{sub}_{c['host']}") for c in cameras for sub in ("", "_sub")}
+        owners = {}
         for c in cameras:
             for sub in ("", "_sub"):
-                self.add_folder(c["name"], sub, root / f"{c['name']}{sub}_{c['host']}")
+                d = root / f"{c['name']}{sub}_{c['host']}"
+                name = self.camera(c["name"])
+                identity = (d.resolve() if d.parent == root and path_kind(d) == "dir" else d).as_posix().casefold()
+                if identity in owners:
+                    self.keep(f"Ordner {d.name} mehrdeutig: {owners[identity]} und {c['name']} ({sub or 'Main'})")
+                owners[identity] = f"{name} ({sub or 'Main'})"
+                self.add_folder(name, sub, d)
         # Unter einer zweiten Adresse derselben Kamera gefunden: dann gab es unter der ersten nur noch nichts
         for name, sub, _d in self.dirs:
             self.absent.pop((name, sub), None)
+
+    def camera(self, name: str) -> str:
+        return self.by_name.get(name.casefold(), name)
+
+    def plate_camera(self, name: str | None) -> str:
+        return self.camera(name or self.plates_camera)
+
+    def display(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else str(path)
+
+    def clips(self, day: Path):
+        for p in clips_of(day):
+            if start_of(p.name) and p.stat().st_size:
+                yield p
+            else:
+                self.keep(f"{p}: leere Datei oder ungültiger Aufnahmezeitpunkt")
+
+    def prepare(self) -> None:
         self.labels_known = True
         self.label_rows = self.read_label_rows()
         # Vor dem ersten Löschen bestimmen: neuester Tag je Kamera, bei Clips und insgesamt
         self.newest_clip: dict[str | None, str] = {}
         for name, _sub, d in self.dirs:
-            day = next((day.name for day in reversed(date_dirs(d)) if clips_of(day)), "")
+            day = next((p.name for p in reversed(date_dirs(d)) if list(self.clips(p))), "")
             self.newest_clip[name] = max(day, self.newest_clip.get(name, ""))
         self.newest = dict(self.newest_clip)
         for name, day in self.data_days():
             self.newest[name] = max(day, self.newest.get(name, ""))
-        self.newest[None] = max(self.newest.values(), default="")       # Daten ohne Kameraangabe
 
     def add_folder(self, name: str, sub: str, d: Path) -> None:
         why, absent = "", False
@@ -168,11 +197,11 @@ class Cleanup:
                 yield from ((name, day) for day in self.event_days(d))
         for row in self.rows(self.det / "plates" / "tracks.jsonl"):
             if clip := row_clip(row):
-                yield row.get("camera") or None, clip.name[:10]
+                yield self.plate_camera(row.get("camera")), clip.name[:10]
         for sub, pattern in PLATE_RES.items():
             for p in real_files(self.det / "plates" / sub):
                 if m := pattern.fullmatch(p.name):
-                    yield m.group(1), m.group(2)
+                    yield self.plate_camera(m.group(1)), m.group(2)
         for _key, camera, video, _cls in self.label_rows:
             yield camera, video[:10]
 
@@ -198,7 +227,7 @@ class Cleanup:
     def usable(self, p: Path, kind: str = "dir") -> bool:
         found = path_kind(p)
         if found == "link":
-            self.keep(f"{p.relative_to(self.root)}: Verknüpfung, wird nicht verfolgt")
+            self.keep(f"{self.display(p)}: Verknüpfung, wird nicht verfolgt")
         return found == kind
 
     def blocked(self, camera: str | None, newest: dict, what: str) -> bool:
@@ -214,11 +243,12 @@ class Cleanup:
 
     def confirm(self) -> None:
         """Die bestätigten Clips merken. Main- und Sub-Dateinamen eines Ereignisses weichen etwas voneinander ab."""
-        for _key, camera, video, cls in self.label_rows:
-            if cls != "fp" and (start := start_of(video)):
-                for s in range(-MATCH_TOLERANCE_S, MATCH_TOLERANCE_S + 1):
-                    for c in (camera, None):
-                        self.confirmed[c, start + timedelta(seconds=s)] = (video, camera)
+        for key, camera, video, cls in self.label_rows:
+            if cls != "fp":
+                for clip in {video, key.split("/")[1]}:
+                    start = start_of(clip)
+                    for s in range(-MATCH_TOLERANCE_S, MATCH_TOLERANCE_S + 1):
+                        self.confirmed[camera, start + timedelta(seconds=s)] = (video, camera)
 
     def spare(self, camera: str | None, name: str) -> bool:
         """Gehört die alte Datei oder Zeile zu einem von Hand bestätigten Clip? camera=None: Kamera unbekannt."""
@@ -228,7 +258,7 @@ class Cleanup:
         return bool(clip)
 
     def may_go(self, camera: str | None, day: str, what: str) -> bool:
-        if not self.old(day):
+        if camera in self.failed or not self.old(day):
             return False
         if camera and camera not in self.names:
             self.unknown[what, camera] += 1
@@ -243,7 +273,8 @@ class Cleanup:
             return False
         if sub:
             return (self.det / name / "done.txt").exists()
-        return any(f[1:2] == [name] for f in read_done(self.det / "plates" / "done.txt"))
+        return any(len(f) > 1 and self.camera(f[1]) == name
+                   for f in read_done(self.det / "plates" / "done.txt", plates=True))
 
     def not_searched(self, name: str, sub: str, asked: bool = False) -> str | None:
         """Warum ein Ordner nicht durchsucht wurde, in dem Clips liegen könnten, sonst None. Ein fehlender Ordner
@@ -298,10 +329,10 @@ class Cleanup:
             n, size = n + 1, size + s
         self.report(what, n, size)
 
-    def rewrite(self, path: Path, drop) -> None:
+    def rewrite(self, path: Path, drop) -> bool:
         """Zeilen, für die drop(Zeile) gilt, entfernen; alle anderen bleiben Byte für Byte erhalten."""
         if not self.usable(path, "file"):
-            return
+            return not path_kind(path)
         lines = path.read_bytes().splitlines(keepends=True)
         keep = [x for x in lines if not drop(x.decode("utf-8", "replace"))]
         n = len(lines) - len(keep)
@@ -321,10 +352,11 @@ class Cleanup:
                 self.errors += 1
                 tmp.unlink(missing_ok=True)
                 print(f"  FEHLER {path}: {e}")
-                return
-        self.report(f"Zeilen in {path.relative_to(self.root)}", n)
+                return False
+        self.report(f"Zeilen in {self.display(path)}", n)
+        return True
 
-    def rewrite_rows(self, path: Path, camera: str | None, what: str) -> None:
+    def rewrite_rows(self, path: Path, camera: str | None, what: str) -> bool:
         """Alte Zeilen einer JSONL-Datei entfernen. camera: gilt für alle Zeilen, sonst steht sie in der Zeile."""
         def drop(line: str) -> bool:
             try:
@@ -335,22 +367,28 @@ class Cleanup:
             clip = row_clip(row)
             if clip is None:
                 return False
-            cam = camera or row.get("camera") or None
+            cam = camera or self.plate_camera(row.get("camera"))
             return self.may_go(cam, clip.name[:10], what) and not self.spare(cam, clip.name)
-        self.rewrite(path, drop)
+        return self.rewrite(path, drop)
 
-    def rewrite_done(self, path: Path, sub: str, camera: str | None) -> None:
+    def rewrite_done(self, path: Path, sub: str, camera: str | None) -> bool:
         """done-Einträge alter Clips entfernen, die es sicher nicht mehr gibt."""
         doubts: Counter = Counter()
 
         def drop(line: str) -> bool:
-            clip, *extra = (x.strip() for x in line.split("\t"))
+            fields = done_fields(line, "plates" if not sub else "v2" if path.name == "done_v2.txt" else "sub")
+            if not fields:
+                self.keep(f"{self.display(path)}: beschädigter done-Eintrag {line[:40]!r}")
+                return False
+            clip, *extra = fields
             name = clip.split("/")[-1]
-            cam = camera or (extra[0] if extra else "") or None
-            return bool(FILENAME_RE.fullmatch(name)) and self.old(name[:10]) and self.clip_gone(sub, name, cam, doubts)
-        self.rewrite(path, drop)
+            cam = camera or self.plate_camera(extra[0] if extra else None)
+            return (cam in self.names and self.may_go(cam, name[:10], "Bearbeitungsstand") and not self.spare(cam, name)
+                    and self.clip_gone(sub, name, cam, doubts))
+        ok = self.rewrite(path, drop)
         for why, n in doubts.items():
-            self.keep(f"{n} Einträge in {path.relative_to(self.root)} (Clip gilt weiter als bearbeitet): {why}")
+            self.keep(f"{n} Einträge in {self.display(path)} (Clip gilt weiter als bearbeitet): {why}")
+        return ok
 
     def locked(self, folder: Path, *names: str) -> list | None:
         """Sperren der Erkennung holen, damit nichts gleichzeitig angehängt wird. Der Probelauf legt dafür
@@ -362,7 +400,7 @@ class Cleanup:
             for fh in filter(None, locks):
                 fh.close()
         if None in locks:
-            self.keep(f"{folder.relative_to(self.root)}: Es läuft gerade eine Auswertung, bitte zuerst beenden")
+            self.keep(f"{self.display(folder)}: Es läuft gerade eine Auswertung, bitte zuerst beenden")
             return None
         return locks if self.delete else []
 
@@ -379,7 +417,7 @@ class Cleanup:
                 files, other = [], []
                 for day in date_dirs(d):
                     if self.old(day.name) and self.usable(day):
-                        clips = clips_of(day)
+                        clips = list(self.clips(day))
                         files += [p for p in clips if not self.spare(name, p.name)]
                         other += [p.name for p in day.iterdir() if p not in clips]
                 self.remove(f"Clips {d.name}", files)
@@ -410,15 +448,19 @@ class Cleanup:
             locks = self.locked(d, "detect", "redo")
             if locks is None:
                 continue
-            self.rewrite_rows(d / "events.jsonl", name, "Erkennungsdaten")
-            if self.usable(d / "crops"):
-                self.remove(f"Bildausschnitte {name}", [
-                    p for p in real_files(d / "crops") if (m := CROP_RE.fullmatch(p.name))
-                    and self.old(m.group(1)) and not self.spare(name, p.name)])
-            for f in ("done_v2.txt", "done.txt"):
-                self.rewrite_done(d / f, "_sub", name)
-            for fh in locks:
-                fh.close()
+            try:
+                if not (self.rewrite_rows(d / "events.jsonl", name, "Erkennungsdaten")
+                        and self.rewrite_done(d / "done_v2.txt", "_sub", name)
+                        and self.rewrite_done(d / "done.txt", "_sub", name)):
+                    self.failed.add(name)
+                    continue
+                if self.usable(d / "crops"):
+                    self.remove(f"Bildausschnitte {name}", [
+                        p for p in real_files(d / "crops") if (m := CROP_RE.fullmatch(p.name))
+                        and self.old(m.group(1)) and not self.spare(name, p.name)])
+            finally:
+                for fh in locks:
+                    fh.close()
         known = {"plates", *map(os.path.normcase, self.names)}
         for d in sorted(self.det.iterdir()):
             if os.path.normcase(d.name) not in known and path_kind(d) == "dir":
@@ -431,15 +473,20 @@ class Cleanup:
         locks = self.locked(d, "plates")
         if locks is None:
             return
-        self.rewrite_rows(d / "tracks.jsonl", None, "Kennzeichendaten")
-        for sub, pattern in PLATE_RES.items():
-            if self.usable(d / sub):
-                self.remove(f"Bilder plates/{sub}", [
-                    p for p in real_files(d / sub) if (m := pattern.fullmatch(p.name))
-                    and self.may_go(m.group(1), m.group(2), "Kennzeichendaten") and not self.spare(m.group(1), p.name)])
-        self.rewrite_done(d / "done.txt", "", None)
-        for fh in locks:
-            fh.close()
+        try:
+            if not (self.rewrite_rows(d / "tracks.jsonl", None, "Kennzeichendaten")
+                    and self.rewrite_done(d / "done.txt", "", None)):
+                self.failed.update(self.names)
+                return
+            for sub, pattern in PLATE_RES.items():
+                if self.usable(d / sub):
+                    self.remove(f"Bilder plates/{sub}", [
+                        p for p in real_files(d / sub) if (m := pattern.fullmatch(p.name))
+                        and self.may_go(cam := self.plate_camera(m.group(1)), m.group(2), "Kennzeichendaten")
+                        and not self.spare(cam, p.name[len(m.group(1) or ""):])])
+        finally:
+            for fh in locks:
+                fh.close()
 
     def open_labels(self, mode: str) -> sqlite3.Connection:
         # as_uri() macht aus \\server\freigabe eine Adresse mit Rechnername, die SQLite ablehnt
@@ -450,15 +497,34 @@ class Cleanup:
     def read_label_rows(self) -> list[tuple[str, str, str, str | None]]:
         """(Schlüssel, Kamera, Clip, Klasse) der Korrekturen von Hand; gelesen wird auch über Verknüpfungen."""
         db = self.det / "labels.db"
-        if not path_kind(db) and path_kind(self.det) != "link":
+        if not self.require_db and not path_kind(db) and path_kind(self.det) != "link":
             return []
         con = None
         try:
             con = self.open_labels("ro")
-            return [r for r in con.execute("SELECT key, camera, video, cls FROM labels") if re.fullmatch(CLIP, r[2] or "")]
-        except sqlite3.Error as e:
+            rows = []
+            for rowid, key, camera, video, orig, cls in con.execute(
+                    "SELECT rowid, key, camera, video, orig_cls, cls FROM labels"):
+                fields = key.split("/") if isinstance(key, str) else []
+                if (len(fields) != 4 or not isinstance(camera, str) or not camera.strip()
+                        or not isinstance(video, str) or not re.fullmatch(CLIP, video)
+                        or not re.fullmatch(CLIP, fields[1]) or not start_of(video) or not start_of(fields[1])
+                        or not fields[2] or orig not in (None, fields[2])
+                        or not re.fullmatch(r"[0-9]+(?:@v[1-9][0-9]*)?", fields[3])
+                        or cls not in (None, "person", "bicycle", "motorcycle", "car", "truck", "bus", "animal", "fp")):
+                    raise ValueError(f"beschädigte Korrektur in Zeile {rowid}, Schlüssel {key!r}, Video {video!r}")
+                prefix, clip = fields[:2]
+                main = prefix == "plates" or prefix.startswith("plates@")
+                expected = self.plates_camera if prefix == "plates" else prefix.removeprefix("plates@")
+                # Ältere Main-Korrekturen nennen auch den zeitnahen Sub-Clip des Ereignisses.
+                close = abs(start_of(clip) - start_of(video)) <= timedelta(seconds=MATCH_TOLERANCE_S)
+                if camera.casefold() != expected.casefold() or clip != video and not (main and close):
+                    raise ValueError(f"Widerspruch in Zeile {rowid}, Schlüssel {key!r}, Kamera {camera!r}, Video {video!r}")
+                rows.append((key, self.camera(camera), video, cls))
+            return rows
+        except (sqlite3.Error, ValueError) as e:
             self.labels_known = False
-            self.keep(f"alles: detections/labels.db nicht lesbar ({e}), die von Hand bestätigten Clips sind unbekannt")
+            self.keep(f"alles: {self.display(db)} nicht lesbar ({e}), die von Hand bestätigten Clips sind unbekannt")
             return []
         finally:
             if con:
@@ -476,7 +542,7 @@ class Cleanup:
                 with con:
                     con.executemany("DELETE FROM labels WHERE key = ?", keys)
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self.report("Korrekturen in detections/labels.db", len(keys))
+            self.report(f"Korrekturen in {self.det / 'labels.db'}", len(keys))
         except sqlite3.Error as e:
             self.errors += 1
             print(f"  FEHLER {self.det / 'labels.db'}: {e}")
@@ -484,12 +550,48 @@ class Cleanup:
             if con:
                 con.close()
 
+    def check_databases(self, folder: Path) -> None:
+        """Auch alte Viewer haben --det-dir unterstützt, ohne ihn in der Ablage zu vermerken."""
+        for child in folder.iterdir():
+            if child.name.casefold() == "labels.db" and child != self.det / "labels.db":
+                self.keep(f"Weitere Korrekturdatei {child}, bitte --det-dir prüfen")
+            elif (child != self.det and os.path.normcase(child.name) not in self.configured
+                  and not DATE_RE.fullmatch(child.name) and path_kind(child) == "dir"):
+                self.check_databases(child)
+
     def run(self, parts: list[str]) -> int:
+        print(f"Korrekturen: {self.det / 'labels.db'}")
+        guard = self.root / ".labels.guard"
+        lock = None
+        try:
+            if self.delete or path_kind(guard):
+                if path_kind(guard) == "link" or (lock := lock_file(guard)) is None:
+                    self.keep(f"Ablage gesperrt: {guard}")
+            if not self.errors:
+                registered = check_viewer(self.root, self.det, self.plates_camera)
+                self.require_db |= registered
+                self.check_databases(self.root)
+                default = self.root / "detections"
+                if path_kind(default) == "link" and self.det.resolve() != default.resolve() and path_kind(default / "labels.db"):
+                    self.keep(f"Mehrere Korrekturdateien, bitte auch {default / 'labels.db'} prüfen")
+                if not self.errors:
+                    self.execute(parts)
+        except (OSError, OverflowError) as e:
+            self.keep(f"Abgebrochen: {e}")
+        finally:
+            if lock:
+                lock.close()
+        return self.summary()
+
+    def execute(self, parts: list[str]) -> None:
+        self.prepare()
         if "labels" not in parts:
             self.confirm()
         for part in PARTS:          # feste Reihenfolge: done-Einträge hängen davon ab, welche Clips noch da sind
             if part in parts and self.labels_known:
                 getattr(self, part)()
+
+    def summary(self) -> int:
         if self.spared:
             print(f"  Von Hand bestätigt und deshalb behalten: {len(self.spared)} Clip(s), der älteste vom "
                   f"{min(self.spared)[0][:10]}")
@@ -515,6 +617,8 @@ def main() -> None:
     p.add_argument("--delete", action="store_true", help="wirklich löschen (sonst nur anzeigen)")
     p.add_argument("--allow-empty", action="store_true",
                    help="auch löschen, wenn dadurch von einer Kamera nichts übrig bleibt (vorher die Uhr des PCs prüfen)")
+    p.add_argument("--det-dir", type=Path, help="Erkennungsordner wie im Viewer")
+    p.add_argument("--plates-camera", default="garage2", help="Kamera alter Kennzeichen wie im Viewer")
     args = p.parse_args()
 
     config = read_config(CONFIG_FILE)
@@ -529,7 +633,8 @@ def main() -> None:
 
     print(f"{'LÖSCHEN' if args.delete else 'Probelauf (es wird nichts gelöscht)'}: {root}, Aufnahmen vor dem {cutoff}")
     try:
-        rc = Cleanup(root, config.get("cameras", []), cutoff, args.delete, args.allow_empty).run(args.what)
+        rc = Cleanup(root, config.get("cameras", []), cutoff, args.delete, args.allow_empty,
+                     Path(os.path.abspath(args.det_dir)) if args.det_dir else None, args.plates_camera).run(args.what)
     except OSError as e:
         sys.exit(f"Fehler: abgebrochen, {e}")
     if not args.delete:

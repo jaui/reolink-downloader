@@ -9,9 +9,11 @@ import json
 import locale
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -59,23 +61,45 @@ def read_config(path: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 def error_text(e: BaseException) -> str:
-    """Fehler für Ausgabe und Statusdatei; Zugangsdaten in Adressen werden ausgeblendet."""
-    text = re.sub(r"(?i)\b(token|password|user)=[^&\s'\"]*", r"\1=***", str(e))
-    text = re.sub(r"""(?i)(["'](?:token|password|user(?:name)?)["']\s*:\s*)(["']).*?\2""", r"\1\2***\2", text)     # JSON
-    return f"{type(e).__name__}: {text}" if text else type(e).__name__
+    """Bibliotheksfehler können URLs, JSON oder Fragmente mit Zugangsdaten enthalten."""
+    name = type(e).__name__
+    text = f"{name} {e}".lower()
+    if isinstance(e, ClipIncomplete):       # eindeutige Fehlerarten zuerst, ihr Text enthält Pfade und Bytezahlen
+        cause = "unvollständig geladen"
+    elif disk_full(e):
+        cause = "Datenträger voll"
+    elif isinstance(e, PermissionError):
+        cause = "Zugriff verweigert"
+    elif isinstance(e, TimeoutError) or "timeout" in text or "timed out" in text:
+        cause = "Zeitüberschreitung"
+    elif isinstance(e, ConnectionError) or "connection" in name.lower():
+        cause = "Verbindung fehlgeschlagen"
+    elif re.search(r"login|auth|credential|password|passwort|\b40[13]\b", text):
+        cause = "Anmeldung abgelehnt"
+    elif "connect" in text:
+        cause = "Verbindung fehlgeschlagen"
+    else:
+        cause = "Anfrage fehlgeschlagen"
+    cmd = re.search(r"[?&]cmd=(Download|Search|Playback)(?:&|$)", str(e))
+    return f"{name}: {cause}" + (f" (cmd={cmd[1]})" if cmd else "")
 
 
 def disk_full(e: BaseException) -> bool:
     return isinstance(e, OSError) and e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
 
 
+def recording_age(end: datetime) -> float:
+    """Bei bekanntem Versatz zählt die verstrichene Zeit, auch über die Zeitumstellung hinweg."""
+    if end.utcoffset() is None:
+        age = (datetime.now() - end).total_seconds()
+        if age >= -300:
+            return age
+        # Deutlich in der Zukunft: eventuell die erste der zwei Herbststunden.
+    return datetime.now(timezone.utc).timestamp() - end.timestamp()
+
+
 def still_recording(end: datetime) -> bool:
-    """Endet der Clip laut Kamera gerade erst (oder in der Zukunft)?"""
-    ahead = (end.replace(tzinfo=None) - datetime.now()).total_seconds()     # nach Wanduhr
-    if ahead <= 300:
-        return ahead > -RECORDING_S
-    # Deutlich in der Zukunft: in der doppelten Stunde beim Zurückstellen der Uhr ist der Clip längst fertig
-    return end.timestamp() > datetime.now(timezone.utc).timestamp() - RECORDING_S
+    return recording_age(end) < RECORDING_S
 
 
 async def late_clips_last(todo: list[tuple], list_again, stop, tick=None):
@@ -91,7 +115,7 @@ async def late_clips_last(todo: list[tuple], list_again, stop, tick=None):
     if not late or stop():
         return
     print(f"  {len(late)} Aufnahme(n) enden gerade erst, warte höchstens {RECORDING_S // 60} Minuten", flush=True)
-    age = min((datetime.now() - v.end_time.replace(tzinfo=None)).total_seconds() for v, _fp in late)
+    age = min(recording_age(v.end_time) for v, _fp in late)
     for _ in range(int(min(RECORDING_S - age, RECORDING_S)) + 5):
         if stop():
             return
@@ -103,30 +127,38 @@ async def late_clips_last(todo: list[tuple], list_again, stop, tick=None):
         day = v.start_time.date()
         if day not in days:
             try:
-                days[day] = await list_again(day)
+                files, problem = await list_again(day)
+                if problem:
+                    raise OSError(problem)
+                days[day] = files
             except Exception as e:
                 print(f"  FEHLER: {day} nicht erneut abgefragt: {error_text(e)}", flush=True)
                 days[day] = []
-        same = [x for x in days[day] if x[0].start_time == v.start_time]
-        yield next((x for x in same if x[0].file_name == v.file_name), same[0] if same else (v, fp))
+        same = [x for x in days[day] if x.start_time == v.start_time and x.file_name == v.file_name]
+        if len(same) == 1:
+            yield same[0], fp
+        else:
+            print(f"  FEHLER: {fp.name} bei Nachabfrage nicht eindeutig gefunden", flush=True)
+            yield v, None
 
 
 async def download_clip(host, v, fp: Path, tmp: Path, retries: int, stop, on_chunk=None, on_retry=None) -> None:
     """Clip v über die Zwischendatei tmp nach fp laden, bei Fehlern wiederholen. Der letzte Fehler kommt als Ausnahme.
 
     Endet die Übertragung ohne Fehler, aber zu früh, gibt es ClipIncomplete. Das längere Stück bleibt dann
-    trotzdem unter fp liegen, falls die Größenangabe der Kamera nicht stimmt; weil es kleiner ist als
-    angegeben, versucht es der nächste Lauf erneut."""
+    getrennt von fertigen MP4-Dateien erhalten. Auch bei geänderter Sollgröße bleibt es ein Teilstück."""
+    part = fp.with_suffix(".incomplete")
     last = None
     for attempt in range(1, retries + 1):
         try:
             got = await _receive(host, v, tmp, on_chunk)
             if got and got >= (v.size or 0):
                 os.replace(tmp, fp)
+                part.unlink(missing_ok=True)
                 return
             if attempt == retries or got == last or stop():     # zweimal gleich viel: Wiederholen hilft nicht
-                if got > (fp.stat().st_size if fp.exists() else 0):
-                    os.replace(tmp, fp)
+                if got > max((p.stat().st_size for p in (fp, part) if p.exists()), default=0):
+                    os.replace(tmp, part)
                 attempt = retries
             last = got
             raise ClipIncomplete(f"unvollständig, {got} von {v.size or '?'} Bytes erhalten")
@@ -157,32 +189,92 @@ async def _receive(host, v, tmp: Path, on_chunk) -> int:
     return received
 
 
-def clip_files(vods: list, target: Path) -> list[tuple]:
-    """Je Aufnahme (Aufnahme, Zieldatei): <target>/<datum>/<datum>_<uhrzeit>.mp4.
+def clip_files(vods: list, target: Path, source: str = "", *, uncertain=()) -> list[tuple]:
+    """Je Aufnahme (Aufnahme, Zieldatei). Die Nummer je Sekunde vor dem ersten Download dauerhaft
+    reservieren, auch wenn der Lauf abbricht oder eine spätere Tagesliste nur einen Teil enthält."""
+    if not vods:
+        return []
+    target.mkdir(parents=True, exist_ok=True)
+    db = target / ".recordings.db"
+    try:
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("""CREATE TABLE IF NOT EXISTS recordings (
+                base TEXT, source TEXT, remote TEXT, start TEXT, slot INTEGER,
+                PRIMARY KEY (base, source, remote), UNIQUE (base, slot))""")
+            return reserve_files(con, vods, target, source, uncertain)
+    except sqlite3.Error as e:
+        raise OSError(f"Aufnahmezuordnung {db}: {e}") from e
 
-    Beginnen verschiedene Aufnahmen laut Name zur selben Sekunde (doppelte Stunde bei der
-    Zeitumstellung), heißen die weiteren ..._2.mp4 usw. Schon geladene behalten ihren Namen."""
+
+def existing_clips(folder: Path) -> dict:
+    by_second = {}
+    try:
+        for p in folder.iterdir():
+            if FILENAME_RE.fullmatch(p.name):
+                by_second.setdefault(p.name[:19], []).append(p)
+    except FileNotFoundError:
+        pass
+    return by_second
+
+
+def reserve_files(con, vods: list, target: Path, source: str, uncertain) -> list[tuple]:
     groups: dict[str, list] = {}
     for v in vods:
         groups.setdefault(v.start_time.strftime("%Y-%m-%d_%H-%M-%S"), []).append(v)
-    paths = {}
+    paths, days = {}, {}
     for base, group in groups.items():
-        folder, n, names = target / base[:10], 1, []
-        while n <= len(group) or (folder / f"{base}_{n}.mp4").exists():
-            names.append(folder / (f"{base}.mp4" if n == 1 else f"{base}_{n}.mp4"))
-            n += 1
-        sizes = {p: p.stat().st_size for p in names if p.exists()} if len(names) > 1 else {}
-        rest = []
+        folder = target / base[:10]
+        slots = {(src, remote): n for src, remote, n in con.execute(
+            "SELECT source, remote, slot FROM recordings WHERE base = ?", (base,))}
+        if folder not in days:
+            days[folder] = existing_clips(folder)
+        existing = days[folder].get(base, [])
+        known = {clip_path(folder, base, n) for n in slots.values()}
+        if group[0].start_time.date() in uncertain and set(existing) - known:
+            print(f"  {base}: unvollständige Tagesliste, Zuordnung bleibt offen", flush=True)
+            continue
+        legacy = archive_slots(group, existing) if existing and not slots else {}
         for v in sorted(group, key=lambda v: v.file_name):
-            same = next((p for p in names if sizes.get(p) == v.size), None)
-            if same:
-                paths[id(v)] = same
-                names.remove(same)
-            else:
-                rest.append(v)
-        for v, p in zip(rest, names):
-            paths[id(v)] = p
-    return [(v, paths[id(v)]) for v in vods]
+            key = source, v.file_name
+            if key not in slots:
+                n = legacy.get(v.file_name)
+                if n is None:
+                    n = 1
+                    while n in slots.values() or clip_path(folder, base, n) in existing:
+                        n += 1
+                slots[key] = n
+                con.execute("INSERT INTO recordings VALUES (?, ?, ?, ?, ?)",
+                            (base, source, v.file_name, v.start_time.isoformat(), n))
+            paths[id(v)] = clip_path(folder, base, slots[key])
+    return [(v, paths[id(v)]) for v in vods if id(v) in paths]
+
+
+def archive_slots(group: list, existing: list[Path]) -> dict:
+    """Nur vollständige, eindeutige Gruppen übernehmen. Ein Teilstück könnte in der
+    doppelten Stunde (letzter Sonntag im Oktober, MEZ/MESZ) zur anderen Aufnahme gehören."""
+    if len(group) != len(existing):
+        return {}
+    by_size = {}
+    for p in existing:
+        slot = int(p.stem[20:] or 1)
+        if clip_path(p.parent, p.stem[:19], slot) != p:
+            return {}
+        by_size[p.stat().st_size] = slot
+    if len(group) == 1:
+        size, slot = next(iter(by_size.items()))
+        v = group[0]
+        t = v.start_time
+        repeated = t.month == 10 and t.day >= 25 and t.weekday() == 6 and t.hour == 2
+        if not repeated or size >= max(1, v.size or 0):
+            return {v.file_name: slot}
+    elif len(by_size) == len(group) and 0 not in by_size and by_size.keys() == {v.size for v in group}:
+        return {v.file_name: by_size[v.size] for v in group}
+    return {}
+
+
+def clip_path(folder: Path, base: str, n: int) -> Path:
+    return folder / (f"{base}.mp4" if n == 1 else f"{base}_{n}.mp4")
 
 
 def remove_old_parts(target: Path) -> int:
@@ -269,22 +361,24 @@ def append_lines(path: Path, lines: list[str]) -> None:
             if fh.seek(0, 2):
                 fh.seek(-1, 2)
                 if fh.read(1) != b"\n":
-                    data = b"\n" + data
+                    # Ein abgebrochener neuer Eintrag darf nie wie ein gültiger alter aussehen.
+                    data = (b"\t<abgebrochen>\n" if path.name in ("done.txt", "done_v2.txt") else b"\n") + data
             fh.write(data)
     finally:
         lock.close()
 
 
-def jsonl_rows(path: Path):
+def jsonl_rows(path: Path, *, numbered=False):
     """Zeilen einer JSONL-Datei; None für unlesbare (z. B. nach Stromausfall abgeschnittene)."""
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for i, line in enumerate(f, 1):
             if line.strip():
                 try:
                     row = json.loads(line)
                 except ValueError:
                     row = None
-                yield row if isinstance(row, dict) else None
+                row = row if isinstance(row, dict) else None
+                yield (i, row) if numbered else row
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -295,16 +389,94 @@ def read_jsonl(path: Path) -> list[dict]:
     return [r for r in rows if r is not None]
 
 
-def read_done(path: Path) -> list[list[str]]:
+def done_fields(line: str, kind: str) -> list[str] | None:
+    """Nur abgeschlossene Zeilen und vollständige Felder. Ältere Formate enden früher."""
+    fields = line.rstrip("\r\n").split("\t")
+    clip = fields[0].split("/")[-1]
+    plates = kind == "plates"
+    if (not line.endswith("\n") or "\ufffd" in line or "\0" in line or not FILENAME_RE.fullmatch(clip)
+            or fields[0] != (clip if plates else f"{clip[:10]}/{clip}")):
+        return None
+    size, at = None, None
+    if plates:
+        if len(fields) > 4 or len(fields) > 1 and ("/" in fields[1] or "\\" in fields[1] or fields[1] == "<abgebrochen>"):
+            return None
+        size = fields[2] if len(fields) >= 3 else None
+        at = fields[3] if len(fields) == 4 else None
+    elif kind == "v2":
+        if len(fields) > 4 or len(fields) > 1 and set(fields[1].split(",")) - {"person", "bike", "vehicle"}:
+            return None
+        at = fields[2] if len(fields) >= 3 else None
+        size = fields[3] if len(fields) == 4 else None
+    else:
+        if len(fields) > 2:
+            return None
+        size = fields[1] if len(fields) == 2 else None
+    if size is not None and (not re.fullmatch(r"[0-9]{1,20}", size) or not int(size)):
+        return None
+    try:
+        datetime.strptime(clip[:19], "%Y-%m-%d_%H-%M-%S")
+        if at is not None and (len(at) != 23 or datetime.fromisoformat(at).isoformat(timespec="milliseconds") != at):
+            return None
+    except ValueError:
+        return None
+    return fields
+
+
+def read_done(path: Path, *, plates=False, broken=None, camera=None) -> list[list[str]]:
     """done-Dateien: je Zeile die mit Tabulator getrennten Felder, zuerst der Clip. Weitere Felder können fehlen
     (ältere Einträge):
         <kamera>/done.txt      <datum>/<datei>, Dateigröße
-        <kamera>/done_v2.txt   <datum>/<datei>, ausgewertete Klassen, Zeitpunkt ("at" der Zeilen in events.jsonl)
+        <kamera>/done_v2.txt   <datum>/<datei>, ausgewertete Klassen, Zeitpunkt ("at" der Zeilen in events.jsonl), Dateigröße
         plates/done.txt        <datei>, Kamera, Dateigröße, Zeitpunkt ("at" der Zeilen in tracks.jsonl)"""
     if not path.exists():
         return []
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return [[x.strip() for x in line.split("\t")] for line in lines if line.strip()]
+    kind = "plates" if plates else "v2" if path.name == "done_v2.txt" else "sub"
+    rows = []
+    with path.open(encoding="utf-8", errors="replace", newline="") as fh:
+        for i, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            fields = done_fields(line, kind)
+            if fields:
+                rows.append(fields)
+            else:
+                print(f"Hinweis: beschädigter Eintrag in {path}, Zeile {i} übersprungen", flush=True)
+            if broken is not None:
+                name, *more = line.rstrip("\r\n").split("\t")
+                # Ohne lesbare Kamera auch den Lauf mit --camera wieder zulassen. Ein späterer
+                # gültiger Eintrag für diese Kamera schließt genau diesen Versuch ab.
+                if (plates and more and more[0] and more[0] != camera and "\ufffd" not in more[0]
+                        and more[0] != "<abgebrochen>"):
+                    continue
+                if fields:
+                    broken.discard(name)
+                else:
+                    broken.add(name)
+    return rows
+
+
+def sub_versions(folder: Path):
+    """done_v2.txt: (Clip -> neu ausgewertete Arten; None = alter Eintrag ohne diese Angabe,
+    (Clip, Art) -> Zeitpunkt der letzten Auswertung, soweit er dabeisteht, Clips mit Abschluss)."""
+    out: dict[str, set | None] = {}
+    latest: dict[tuple[str, str], str] = {}
+    for rel, *more in read_done(folder / "done_v2.txt"):
+        known = {g for g in (more or [""])[0].split(",") if g}
+        out[rel] = (out.get(rel) or set()) | known or None
+        for kind in known if len(more) > 1 else ():
+            latest[rel, kind] = more[1]
+    completed = out.keys() | {f[0] for f in read_done(folder / "done.txt")}
+    return out, latest, completed
+
+
+def superseded(tr: dict, kind: str, latest: dict, completed: set) -> bool:
+    """Neue Zeilen (at mit Millisekunden) erst mit passendem Abschluss über ältere stellen."""
+    rel, at = tr["video"], tr.get("at")
+    stamp = latest.get((rel, kind))
+    if stamp:
+        return at != stamp
+    return rel in completed and bool(at) and len(at) == 23
 
 
 def done_size(fields: list[str], i: int) -> int | None:
@@ -315,7 +487,11 @@ def done_size(fields: list[str], i: int) -> int | None:
 def lock_folder(folder: Path, name: str):
     """Sperrdatei im Ausgabeordner. Sie gilt, solange der Rückgabewert lebt; das System gibt sie auch
     nach einem Absturz frei. None, wenn schon ein anderer Lauf sie hält."""
-    fh = open(folder / f".{name}.lock", "a+b")
+    return lock_file(folder / f".{name}.lock")
+
+
+def lock_file(path: Path):
+    fh = open(path, "a+b")
     try:
         fh.seek(0)
         if os.name == "nt":
@@ -328,6 +504,37 @@ def lock_folder(folder: Path, name: str):
         fh.close()
         return None
     return fh
+
+
+def viewer_settings(root: Path, det: Path, camera: str) -> dict:
+    """Relative Ablagen bleiben auch nach einem Umzug oder über ein Netzlaufwerk vergleichbar."""
+    root, det = root.resolve(), det.resolve()
+    if det == (root / "detections").resolve():
+        det = root / "detections"
+    return {"det_dir": str(det.relative_to(root) if det.is_relative_to(root) else det), "plates_camera": camera}
+
+
+def check_viewer(root: Path, det: Path, camera: str, register=False) -> bool:
+    """Nur unter .labels.guard aufrufen. Nie still auf eine andere Korrekturdatei wechseln."""
+    path = root / ".viewer.json"
+    if not camera.strip():
+        raise OSError("Für --plates-camera fehlt der Kameraname")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (Path(data["det_dir"]) != Path(viewer_settings(root, det, camera)["det_dir"])
+                or data["plates_camera"].casefold() != camera.casefold()):
+            raise OSError(f"{path} nennt --det-dir {data['det_dir']} und --plates-camera {data['plates_camera']}. "
+                          "Abweichende Zuordnung, bitte prüfen.")
+        return True
+    except FileNotFoundError:
+        if register:
+            with path.open("x", encoding="utf-8") as fh:
+                json.dump(viewer_settings(root, det, camera), fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+        return False
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise OSError(f"{path} beschädigt: {e}") from e
 
 
 def wait_for_lock(folder: Path, name: str, seconds: float = LOCK_WAIT_S):
